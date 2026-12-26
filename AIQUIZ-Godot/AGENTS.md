@@ -58,6 +58,9 @@ structural checks from runtime evidence. Preserve unrelated worktree changes.
 - 公開した更新は、起動した人にすぐ届き、取り消せない（もう更新した人は元に戻らない）。
   公開後に問題が見つかったら、版を上げて直したパッチを同じ手順で出す。
 - `PatchBoot` は `[autoload]` の先頭のままにする。
+- ママチャリ（シークレットの乗り物）は廃止中で、更新にも入れない（2026-11-15、ユーザーの決定）。
+  `RideData.retired` と、`export_presets.cfg` の `exclude_filter` にある `assets/vehicles/mamachari/*`・
+  `assets/audio/sfx/game/bike_*` は、ユーザーに頼まれるまで戻さない。くわしくは `docs/mamachari_motion.md` の冒頭。
 
 # Blender（3D制作）
 

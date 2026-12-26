@@ -13,7 +13,8 @@ extends Node3D
 ## 時間の流れ（秒。T_* の定数）：
 ##   0.0 魂が死んだ所からその場で起き上がって真上へ浮かぶ（横へは動かない）
 ##   → 0.05 雲がコースの先の空から一気に降りてきて、2 人の前の上に止まって 2 人（うしろのカメラ）の方を向く
-##   → 1.2 ハテナが縄を頭上へ上げて回し始める（だんだん速く・大きく）→ 2.55 投げる → 3.05 輪が頭を越えて落ちる
+##   → 1.2 ハテナが垂れた輪を頭上へ回し上げて回し始める（だんだん速く・大きく。前が下がった面で回す）
+##   → 2.55 投げる（輪が右に来て前へ動いている瞬間に放す。輪は開いたまま、放物線で 2 人の上へ落ちていく）
 ##   → 3.2 引いて締める → 3.56 真上へ吊り上げる → 3.76〜7.7 壁より高く飛び、コース（ベルト・壁・左右の客席）を流して
 ##   ゴールの門を呼び寄せる → 6.75 門の手前へ低く降りる → 7.55 縄を引いて 2 人をうしろへ振り上げ → 8.1 前へ振り抜いて投げつける
 ##   → 2 人はラグドール（LassoSoulRagdoll）になって回りながら門の下をくぐり、ゴールラインの先に叩きつけられて転がる
@@ -67,7 +68,7 @@ const TWIRL_PIVOT := Vector3(-0.56, 1.06, 0.08)
 ## 輪のいちばん大きい半径。2 つの輪は同じ向き・同じ角度で回るので、結び目の間（約 2 m）を保ったまま重ならない
 const TWIN_PIVOT := Vector3(-0.8, 0.98, 0.1)
 const TWIN_KNOT_OUT := 0.24
-const TWIN_SPOKE := 1.0
+const TWIN_SPOKE := 1.08
 const TWIN_RADIUS := 0.62
 ## 両手の縄で 1 人ずつ吊って運ぶあいだ、2 人をぶん回す速さ（1 秒の回転数。いちばん速いとき。回し方は _whirl_omega）
 const WHIRL_REV := 0.8
@@ -79,9 +80,33 @@ const WHIRL_STYLE := WhirlStyle.WHIRL_NONE
 const WINDMILL_PIVOT := Vector3(-0.8, 0.84, 0.05)
 const WINDMILL_HAND_RADIUS := 0.2
 const TWIRL_HAND_RADIUS := 0.05
-const TWIRL_SPOKE := 0.95
-## 輪の外側の上がり（度。負なら垂れる）
-const TWIRL_DROOP_DEG := -5.0
+const TWIRL_SPOKE := 1.0
+## 回る輪の外側の垂れ（度）：遠心力と重さのつり合いで決まる（ゆっくりのうちは垂れ、速くなるほど水平に近づく）。その下限と上限
+const TWIRL_DROOP_MIN_DEG := 2.5
+const TWIRL_DROOP_MAX_DEG := 13.0
+## 回す面の傾き（度）：前（投げる向き）が下がる。回し始めの傾きと、投げる瞬間の傾きの下限・上限。投げる瞬間の傾きは、
+## 放した輪がそのまま的へ落ちていくように、的の低さから決める（_plan_release_tilt）
+const TWIRL_TILT_START_DEG := 8.0
+const TWIRL_TILT_MIN_DEG := 14.0
+const TWIRL_TILT_MAX_DEG := 36.0
+## 回す面の横の傾き（度）：頭の上を通る側が高い（輪が帽子と「？」の上を越える）。左手の縄は左右を反す
+const TWIRL_ROLL_DEG := 8.0
+## 投げる瞬間の回す角度：輪がハテナの右に来て、前（的の方）へ動いている（石投げのひもと同じで、進む向きへ放す）
+const RELEASE_PHASE := -PI / 2.0
+## 回すあいだ、握った手の先は輪より先を向いて小さな円すいを描く（手首で回す）：先回りの角度と、円すいの開き（度）
+const SPOKE_LEAD_DEG := 40.0
+const SPOKE_CONE_DEG := 7.0
+## 放した輪の進む向き：放した時の速さの向きと、的の向きを混ぜる割合（縄 1 本・両手の縄）
+const LAUNCH_AIM := 0.45
+const LAUNCH_AIM_TWIN := 0.8
+## 張った幹の長さ（手から結び目までの距離に掛ける。わずかなゆとりで、引かれた向きへしなる）
+const TAUT := 1.003
+## 運ぶあいだの向かい風：吊られた束を後ろへ押す加速（m/秒²。いちばん速いとき）と、効き始める速さ（m/秒）
+const HAUL_WIND_ACCEL := 3.6
+const HAUL_WIND_SPEED := 18.0
+## 左手の束の巻き数：持っているとき・投げて送り出したあと
+const COIL_FULL := 3.4
+const COIL_PAID := 1.3
 ## 投げつける前に雲が止まる所（ゴールラインの何 m 手前・高さ）。2 人は門の梁（床から 5 m）の下をくぐって飛ぶ。
 const FLING_BACK := 5.6
 const FLING_Y := 4.2
@@ -150,9 +175,26 @@ class LassoCatch:
 	var honda_angle := 0.0
 	## 運ぶあいだの束のよじれの位相
 	var twist_phase := 0.0
+	## 放す瞬間の輪（回しているあいだ、毎フレーム覚える）：時刻、輪のまん中とその速さ、輪の面の上向き、結び目の方位
+	## （輪のまん中から見た水平の向き）、回る速さ（rad/秒）、輪の半径、輪郭の伸びととがり
+	var release_time := 0.0
 	var release_center := Vector3.ZERO
-	var release_u := Vector3.FORWARD
+	var release_vel := Vector3.ZERO
+	var release_normal := Vector3.UP
+	var release_psi := 0.0
+	var release_spin := 0.0
 	var release_radius := 0.5
+	var release_elong := 1.0
+	var release_point := 0.0
+	var ring_prev := Vector3.INF
+	## 回し上げる前に垂れていた輪の横の向き（ハテナの空間。垂れた輪の向きのまま回し上げ始める）
+	var hang_side := Vector3.ZERO
+	## 飛ぶあいだに輪が面の中で回る角度（放した時の結び目の方位から、的に着くときの方位まで。回す向きのまま）
+	var spin_total := 0.0
+	var flight_ready := false
+	## 締めた帯の輪郭（同じ形のあいだは作り直さない）
+	var band_key := Vector3.INF
+	var band_cache := PackedVector2Array()
 	var bundle := Transform3D.IDENTITY
 	var bundle_up := Vector3.UP
 	var honda_pos := Vector3.ZERO
@@ -240,6 +282,10 @@ var _cloud_tilt_vel := Vector2.ZERO
 var _goal_ready := false
 var _lanes := {}
 var _theta0 := 0.0
+## 投げる瞬間の、回す面の傾き（rad。前が下がる）
+var _release_tilt := deg_to_rad(TWIRL_TILT_MIN_DEG)
+## 景色の流れる速さ（m/秒。コースを流しているあいだの向かい風）
+var _flow := 0.0
 var _soul_pos := {}
 var _soul_vel := {}
 var _cam_eye := Vector3.ZERO
@@ -250,8 +296,16 @@ var _cam_fov := 50.0
 var _final_cam := {}
 var _cues := {}
 var _whirl_count := 0
+## 輪の輪郭（_teardrop）の覚え書き：伸びととがり → 長さ 1 の形
+var _teardrop_cache := {}
 ## 確かめ用（tests/elimination_lasso_runtime.gd の view=）：ハテナを横から寄りで見るカメラ。ふだんは空。
 var debug_view := ""
+## 確かめ用：縄の計算と管のメッシュ作りにかかった時間（マイクロ秒の合計・回数・いちばん長かった 1 回）。
+## debug_profile が true のときだけ測る。
+var debug_profile := false
+var debug_rope_usec := 0
+var debug_rope_frames := 0
+var debug_rope_peak_usec := 0
 
 
 func setup(state: QuizGameState, world_root: Node3D, players: PlayerController, camera_rig: Node3D) -> void:
@@ -343,6 +397,7 @@ func begin() -> bool:
 		c.rope = _rope if c.hand == "R" else _rope_l
 		# 両手に縄を持つときは、左手の束（コイル）は描かない
 		c.rope.coil_visible = not _two_ropes
+		c.rope.coil_turns = COIL_FULL
 	for player_index: int in [1, 2]:
 		if player_index == _shark_rider:
 			# サメに乗った乗り手は、引き取るまでサメに乗ったまま（姿は乗り手の監督が付ける）
@@ -478,8 +533,25 @@ func _plan_stage() -> void:
 	var turns := _whirl_turn_integral(T_YANK, _whirl_end()) / TAU
 	_whirl_scale = maxf(1.0, roundf(turns)) / turns if turns > 0.01 else 1.0
 	_final_cam = _finale_camera_pose()
-	# 回す角度：投げる瞬間に、輪の向き（結び目から輪の真ん中）がハテナの前を向くように始まりを決める
-	_theta0 = -_twirl_integral(T_RELEASE)
+	# 回す角度：投げる瞬間に、輪がハテナの右に来て前へ動いているように始まりを決める
+	_theta0 = RELEASE_PHASE - _twirl_integral(T_RELEASE)
+	_plan_release_tilt()
+
+
+## 投げる瞬間の回す面の傾き：放した輪は、縦は重力に任せて落ちていく（放物線）。締める時刻にちょうど胸の高さへ着くには、
+## 放す瞬間にどれだけ下向きの速さが要るかを求め、輪の進む向き（回す面の傾き）をそれに合わせる。
+func _plan_release_tilt() -> void:
+	var span := T_CINCH - T_RELEASE
+	var radius := TWIN_RADIUS if _two_ropes else 0.82
+	var spoke := TWIN_SPOKE if _two_ropes else TWIRL_SPOKE
+	var speed := TAU * TWIRL_REV_END * (radius * 1.15 + 0.1) * RIG_SCALE
+	var from_y := _cloud_hover.y + (1.14 + spoke) * RIG_SCALE
+	var total := 0.0
+	for c: LassoCatch in _catches:
+		var fall := c.target.y + BAND_Y - from_y
+		var down := -(fall + 0.5 * 9.8 * span * span) / span
+		total += asin(clampf(down / speed, sin(deg_to_rad(TWIRL_TILT_MIN_DEG)), sin(deg_to_rad(TWIRL_TILT_MAX_DEG))))
+	_release_tilt = total / float(maxi(_catches.size(), 1))
 
 
 ## 縄の受け持ち：近ければ右手の縄 1 本の輪を 2 人の並ぶ向きへ広げる。遠ければ、ハテナから見て右にいる方を右手、
@@ -898,6 +970,7 @@ func _update_cloud(dt: float) -> void:
 	_place_rider(dt)
 	# コースを流しているあいだは、景色が後ろへ流れる分だけ速く飛んでいる（雲のなびきとかけらに入れる）
 	var flow := (game_state.world_scroll_z - _scroll_prev) / maxf(dt, 1e-4) if dt > 0.0 else 0.0
+	_flow = flow
 	_scroll_prev = game_state.world_scroll_z
 	var air_vel := _cloud_vel + Vector3(0.0, 0.0, flow)
 	var speed := air_vel.length()
@@ -981,6 +1054,11 @@ func _hatena_pose(t: float) -> Dictionary:
 	var l_shoulder := _mirror(shoulder)
 	var target_dir := (_to_hatena(_catch_target(catch_r) + Vector3.UP * 0.6) - shoulder).normalized()
 	var l_target_dir := (_to_hatena(_catch_target(catch_l) + Vector3.UP * 0.6) - l_shoulder).normalized()
+	if t < T_WINDUP:
+		# 縄を垂らして持っている：握った手の先は、縄の垂れる向き（下）
+		r_dir = _wand_dir("R", t)
+		if two:
+			l_dir = _wand_dir("L", t)
 
 	if t < T_CLOUD_ARRIVE:
 		# 飛んでくる間：前へのめって、帽子を少し浮かせる
@@ -1003,7 +1081,9 @@ func _hatena_pose(t: float) -> Dictionary:
 		var circling := _twirl_hand("R", theta, hand_radius)
 		r_hand = r_hand.lerp(circling, lift)
 		r_pole = Vector3(-1.0, -0.2, 0.3)
-		r_dir = Vector3(-0.15, 1.0, 0.1) if not two else Vector3(-0.35, 1.0, 0.1)
+		# 握った手の先は縄の出る向き（_wand_dir）。腕を広げているぶん、少し外へ倒す
+		var lean := (Vector3(-0.15, 0.0, 0.1) if not two else Vector3(-0.35, 0.0, 0.1)) * lift
+		r_dir = (_wand_dir("R", t) + lean).normalized()
 		var sway := lift * (1.0 - _ss(t, r - 0.55, r - 0.3))
 		pitch = lerpf(pitch, deg_to_rad(7.0), lift) + cos(theta) * deg_to_rad(4.0) * sway
 		roll = 0.0 if two else sin(theta) * deg_to_rad(5.0) * sway
@@ -1014,7 +1094,7 @@ func _hatena_pose(t: float) -> Dictionary:
 			# 左手も左へ広げ、右手と同じ向き・同じ角度で回す（2 つの輪がぶつからない）
 			l_hand = l_hand.lerp(_twirl_hand("L", theta, hand_radius), lift)
 			l_pole = _mirror(r_pole)
-			l_dir = _mirror(r_dir)
+			l_dir = (_wand_dir("L", t) + _mirror(lean)).normalized()
 		else:
 			l_hand = Vector3(0.6, 0.72, 0.28)
 			l_pole = Vector3(0.8, -0.5, -0.3)
@@ -1024,11 +1104,7 @@ func _hatena_pose(t: float) -> Dictionary:
 		var cocked := shoulder + Vector3(-0.09, 0.2, -0.17)
 		var throw_hand: Vector3 = _throw_track(t, cocked, reach)
 		var into_throw := _ss(t, r - 0.4, r - 0.26)
-		var cock_dir := Vector3(0.0, 0.5, -1.0).normalized()
-		var cock_weight := into_throw * (1.0 - _ss(t, r - 0.12, r))
-		var aim := _ss(t, r - 0.1, r + 0.02)
 		r_hand = r_hand.lerp(throw_hand, into_throw)
-		r_dir = r_dir.lerp(cock_dir, cock_weight).lerp(target_dir, aim)
 		r_pole = r_pole.lerp(Vector3(-0.9, -0.5, 0.1), _ss(t, r - 0.12, r + 0.05))
 		pitch += deg_to_rad(float(_track(t, [[r - 0.55, 0.0], [r - 0.26, -17.0], [r - 0.12, -19.0], [r - 0.02, 30.0], [r + 0.14, 25.0], [r + 0.45, 12.0], [r + 0.7, 9.0]])))
 		if not two:
@@ -1041,7 +1117,6 @@ func _hatena_pose(t: float) -> Dictionary:
 		if two:
 			var l_throw: Vector3 = _throw_track(t, _mirror(cocked), l_shoulder + l_target_dir * 0.31)
 			l_hand = l_hand.lerp(l_throw, into_throw)
-			l_dir = l_dir.lerp(cock_dir, cock_weight).lerp(l_target_dir, aim)
 			l_pole = l_pole.lerp(Vector3(0.9, -0.5, 0.1), _ss(t, r - 0.12, r + 0.05))
 		else:
 			# 左手は振り子の重り：溜めで前へ、投げで後ろへ振ってつり合いを取る
@@ -1144,12 +1219,14 @@ func _hatena_pose(t: float) -> Dictionary:
 		# 小さな輪を頭の上で回して、空へ帰る（縄 1 本なら左手を振る。両手ならどちらの手でも回す）
 		var twirl := _exit_twirl(t)
 		var w := _ss(t, T_EXIT, T_EXIT + 0.35)
+		# 握った手の先は縄の出る向き：垂れた輪を回し上げて、頭の上で小さな円すいを描く
+		var swing := _ss(t, T_EXIT + 0.2, T_EXIT + 0.6)
 		r_hand = r_hand.lerp(twirl.hand, w)
-		r_dir = r_dir.lerp(Vector3.UP, w)
+		r_dir = r_dir.lerp(_spoke_dir("R", float(twirl.theta), swing), w)
 		r_pole = r_pole.lerp(Vector3(-1.0, -0.2, 0.3), w)
 		if two:
 			l_hand = l_hand.lerp(twirl.hand_l, w)
-			l_dir = l_dir.lerp(Vector3.UP, w)
+			l_dir = l_dir.lerp(_spoke_dir("L", float(twirl.theta), swing), w)
 			l_pole = l_pole.lerp(Vector3(1.0, -0.2, 0.3), w)
 		else:
 			var wave := sin((t - T_EXIT) * TAU * 2.4)
@@ -1198,7 +1275,8 @@ func _catch_target(c: LassoCatch) -> Vector3:
 	return c.target if c != null else _soul_mid()
 
 
-## 回す角度（投げる瞬間に 0 = ハテナの前）。回す速さは TWIRL_REV_START から TWIRL_REV_END へなめらかに上がる。
+## 回した角度（回し始めから）。回す速さは TWIRL_REV_START から TWIRL_REV_END へなめらかに上がる。輪の向きは
+## _theta0 を足した角度（投げる瞬間に RELEASE_PHASE = ハテナの右）。
 func _twirl_integral(t: float) -> float:
 	var t0 := T_WINDUP
 	var t1 := T_RELEASE - 0.35
@@ -1210,13 +1288,14 @@ func _twirl_integral(t: float) -> float:
 	return TAU * (a * maxf(0.0, t - t0) + (b - a) * (span * smooth_area + maxf(0.0, t - t1)))
 
 
-## 空へ帰るときに回す小さな輪の角度と、手の回る所（ハテナの空間。hand は右手、hand_l は左手）。
+## 空へ帰るときに回す小さな輪の角度・回る速さ（rad/秒）と、手の回る所（ハテナの空間。hand は右手、hand_l は左手）。
 func _exit_twirl(t: float) -> Dictionary:
-	var theta := (t - T_EXIT) * TAU * 1.7
+	var omega := TAU * 1.7
+	var theta := (t - T_EXIT) * omega
 	var circle := Vector3(sin(theta + 1.9), 0.0, cos(theta + 1.9)) * TWIRL_HAND_RADIUS
 	var pivot := TWIN_PIVOT if _two_ropes else TWIRL_PIVOT
 	var lift := Vector3(0.0, 0.04, 0.0)
-	return {"theta": theta, "hand": pivot + lift + circle, "hand_l": _mirror(pivot) + lift + circle}
+	return {"theta": theta, "omega": omega, "hand": pivot + lift + circle, "hand_l": _mirror(pivot) + lift + circle}
 
 
 ## 縄を回すときに手が回る所（ハテナの空間）。両手に縄を持つときは、両手を左右へ広げ、2 本とも同じ向き・同じ角度で回す。
@@ -1227,16 +1306,130 @@ func _twirl_hand(hand: String, theta: float, radius: float) -> Vector3:
 	return (TWIN_PIVOT if hand == "R" else _mirror(TWIN_PIVOT)) + circle
 
 
-## 頭上で回る輪（ハテナの空間）：結び目は手の上（knot_out だけ横へずらす）、輪の真ん中は結び目から u の向き。外側が
-## わずかに垂れる。両手の縄は 2 本とも同じ u で回し、結び目を外へずらすので、2 つの輪はいつも同じだけ離れて重ならない。
-func _twirl_ring(theta: float, radius: float, spoke: float, hand_local: Vector3, knot_out := -0.1) -> Dictionary:
+## 回す速さ（rad/秒）。_twirl_integral の変わる速さ。
+func _twirl_rate(t: float) -> float:
+	if t < T_WINDUP:
+		return 0.0
+	var x := clampf((t - T_WINDUP) / (T_RELEASE - 0.35 - T_WINDUP), 0.0, 1.0)
+	return TAU * lerpf(TWIRL_REV_START, TWIRL_REV_END, x * x * (3.0 - 2.0 * x))
+
+
+## 回す面の傾き（rad。前が下がる）：回し始めは浅く、投げる前に、放した輪が的へ落ちていく向き（_release_tilt）へ。
+func _twirl_tilt(t: float) -> float:
+	return lerpf(deg_to_rad(TWIRL_TILT_START_DEG), _release_tilt, _ss(t, T_TWIRL - 0.1, T_RELEASE - 0.2))
+
+
+## 回すあいだ、握った手から縄（幹）が出る向き（ハテナの空間）：垂れた縄を、外へ振り出しながら頭の上へ回し上げる
+## （lift 0 → 1）。回すあいだは、輪より先を向いた小さな円すいを描く（手首で回している）。左手の縄は、持ち上げる
+## あいだだけ左右を反して外へ振り出し（体をくぐらない）、頭の上では右手の縄と同じ向きにそろえる。
+func _spoke_dir(hand: String, theta: float, lift: float) -> Vector3:
+	var lead := theta + deg_to_rad(SPOKE_LEAD_DEG)
+	var out := Vector3(sin(lead), 0.0, cos(lead))
+	if hand == "L":
+		var blended := _mirror(out).lerp(out, _ss(lift, 0.7, 1.0))
+		out = blended.normalized() if blended.length_squared() > 1e-4 else Vector3.BACK
+	var elevation := lerpf(deg_to_rad(-70.0), deg_to_rad(90.0 - SPOKE_CONE_DEG), lift)
+	return (Vector3.UP * sin(elevation) + out * cos(elevation)).normalized()
+
+
+## 握った手から縄（幹）が出る向き（ハテナの空間）。回すあいだの向き（_spoke_dir）に、投げの溜め（うしろへ倒す）と
+## 振り出し（的の方へ倒す）を重ねる。ハテナの手の向きと、縄の結び目の置き場所の両方がこれを使う。
+func _wand_dir(hand: String, t: float) -> Vector3:
+	var theta := _theta0 + _twirl_integral(t)
+	var dir := _spoke_dir(hand, theta, _ss(t, T_WINDUP, T_TWIRL))
+	var r := T_RELEASE
+	var cock := _ss(t, r - 0.4, r - 0.26) * (1.0 - _ss(t, r - 0.14, r - 0.02))
+	var cast := _ss(t, r - 0.12, r + 0.02)
+	if cock <= 0.0 and cast <= 0.0:
+		return dir
+	var shoulder := Vector3(-0.52, 0.82, 0.0) if hand == "R" else Vector3(0.52, 0.82, 0.0)
+	var to_target := _to_hatena(_catch_target(_hand_catch(hand))) - shoulder
+	var flat := Vector3(to_target.x, 0.0, to_target.z)
+	flat = flat.normalized() if flat.length_squared() > 1e-4 else Vector3.BACK
+	return dir.lerp(Vector3(0.0, 1.0, -0.4).normalized(), cock).lerp((Vector3.UP * 0.93 + flat * 0.37).normalized(), cast).normalized()
+
+
+## 回る輪（ハテナの空間）。theta は輪の向き（結び目から輪の奥へ）の方位。結び目は握った手から wand の向きへ spoke だけ
+## 先（knot_out だけ横へずらす）。面は前（投げる向き）が tilt だけ下がり、頭の上を通る側が少し高い（TWIRL_ROLL_DEG）。
+## 輪の外側は遠心力と重さのつり合いで垂れる（ゆっくりのうちは垂れ、速くなるほど水平に近づく）。swing は持ち上げる途中（0 = 手から垂れている、1 = 回っている）。
+## 両手の縄は 2 本とも同じ theta で回し、結び目を外へずらすので、2 つの輪はいつも同じだけ離れて重ならない。
+## hang_side は、回し上げる前に垂れていた輪の横の向き（垂れた輪をねじらずに、その向きのまま回し上げ始める）。
+## 返すのは {honda, axis（結び目から輪の奥へ）, side（回る向き）, normal, elong, point}。
+func _twirl_ring(hand: String, theta: float, swing: float, radius: float, wand: Vector3, spoke: float, tilt: float,
+		omega: float, knot_out: float, hang_side := Vector3.ZERO) -> Dictionary:
+	var roll := deg_to_rad(TWIRL_ROLL_DEG) * (1.0 if hand == "R" else -1.0)
+	var lean := Basis(Vector3.RIGHT, tilt) * Basis(Vector3.BACK, roll)
 	var u := Vector3(sin(theta), 0.0, cos(theta))
-	var tilt := deg_to_rad(TWIRL_DROOP_DEG)
-	var u_t := (u * cos(tilt) - Vector3.UP * sin(tilt)).normalized()
-	var w := Vector3.UP.cross(u).normalized()
-	# 結び目は手の真上から少し外（帽子のつばに縄が掛からない）
-	var honda := hand_local + Vector3(knot_out, spoke, 0.0) + u * 0.13
-	return {"honda": honda, "center": honda + u_t * radius, "u": u_t, "w": w}
+	if hand == "L":
+		var blended := _mirror(u).lerp(u, _ss(swing, 0.7, 1.0))
+		u = blended.normalized() if blended.length_squared() > 1e-4 else Vector3.BACK
+	var reach := (radius * 1.15 + 0.1) * RIG_SCALE
+	var droop := clampf(atan2(9.8, maxf(omega * omega * reach, 0.1)), deg_to_rad(TWIRL_DROOP_MIN_DEG), deg_to_rad(TWIRL_DROOP_MAX_DEG))
+	var out := _ss(swing, 0.1, 0.9)
+	var axis := Vector3.DOWN * (1.0 - out) + (u * cos(droop) - Vector3.UP * sin(droop)) * out
+	axis = (lean * axis).normalized()
+	# 横の向き：垂れているあいだは垂れた輪の向きのまま、振り出すにつれて回る向きへ
+	var across := Vector3.UP.cross(u)
+	if hang_side != Vector3.ZERO and out < 1.0:
+		var blended := hang_side.lerp(across, out)
+		across = blended.normalized() if blended.length_squared() > 1e-4 else across
+	var side := lean * across
+	side = side - axis * side.dot(axis)
+	side = side.normalized() if side.length_squared() > 1e-6 else (lean * Vector3.UP.cross(u)).normalized()
+	# 結び目は握った手の先（帽子のつばに縄が掛からないよう、少し外）
+	var honda := _rider.grip_local(hand) + wand * spoke + Vector3(knot_out, 0.0, 0.0)
+	# 速く回るほど、遠心力で輪が奥へ伸びる。結び目の所はとがる（しずく形）
+	var elong := 1.0 + 0.16 * clampf(omega / (TAU * TWIRL_REV_END), 0.0, 1.0) * out
+	return {"honda": honda, "axis": axis, "side": side, "normal": axis.cross(side), "elong": elong, "point": lerpf(0.8, 0.5, out)}
+
+
+## 輪の輪郭（結び目から見た 2 次元。x = 結び目から輪の奥へ、y = 横）：結び目を原点に、長さ length のしずく形を、
+## 長さで等間隔に LassoRope.LOOP_COUNT 個（y が正の側から回る）。elong は奥行きと幅の比（1 = 丸）、point は結び目の
+## 所のとがり（0 = 丸、1 = しずく。縄の端が結び目に角度を付けて留まる）。
+func _teardrop(length: float, elong: float, point: float) -> PackedVector2Array:
+	# 形は伸びととがりで決まる（大きさは長さに比例）。細かく刻んだ値ごとに、長さ 1 の形を覚えておく
+	var key := Vector2i(roundi(elong * 100.0), roundi(point * 100.0))
+	var unit: PackedVector2Array = _teardrop_cache.get(key, PackedVector2Array())
+	if unit.is_empty():
+		unit = _teardrop_unit(float(key.x) * 0.01, float(key.y) * 0.01)
+		if _teardrop_cache.size() > 400:
+			_teardrop_cache.clear()
+		_teardrop_cache[key] = unit
+	var out := PackedVector2Array()
+	out.resize(unit.size())
+	for i in range(unit.size()):
+		out[i] = unit[i] * length
+	return out
+
+
+## 長さ 1 のしずく形（_teardrop）。
+static func _teardrop_unit(elong: float, point: float) -> PackedVector2Array:
+	var length := 1.0
+	var samples := 96
+	var raw := PackedVector2Array()
+	raw.resize(samples + 1)
+	var lengths := PackedFloat32Array()
+	lengths.resize(samples + 1)
+	var total := 0.0
+	for m in range(samples + 1):
+		var t := TAU * float(m) / float(samples)
+		var p := Vector2(elong * (1.0 - cos(t)), sin(t) * ((1.0 - point) + point * sin(t * 0.5)))
+		raw[m] = p
+		if m > 0:
+			total += p.distance_to(raw[m - 1])
+		lengths[m] = total
+	var size := length / maxf(total, 1e-6)
+	var count := LassoRope.LOOP_COUNT
+	var out := PackedVector2Array()
+	out.resize(count)
+	var j := 0
+	for i in range(count):
+		var want := total * float(i) / float(count)
+		while j < samples - 1 and lengths[j + 1] < want:
+			j += 1
+		var span := maxf(lengths[j + 1] - lengths[j], 1e-9)
+		out[i] = raw[j].lerp(raw[j + 1], clampf((want - lengths[j]) / span, 0.0, 1.0)) * size
+	return out
 
 
 ## 結び目を手から横へずらす量（ハテナの空間の x）。両手の縄は外へ大きく、縄 1 本なら少しだけ。
@@ -1433,8 +1626,10 @@ func _step_catch(c: LassoCatch, dt: float) -> void:
 	var support := c.target.y + BAND_Y
 	# ゴールの手前へ降りる間に揺れを収める（空気の抵抗を強める）
 	var calm := _ss(_t, T_DESCEND - 0.4, T_FLING_SET) if _goal_ready else 0.0
+	# 向かい風：コースを流して速く飛ぶあいだ、吊られた束は後ろへなびく（門の手前へ降りるまでに収まる）
+	var headwind := Vector3(0.0, 0.0, -HAUL_WIND_ACCEL * (1.0 - exp(-maxf(_flow, 0.0) / HAUL_WIND_SPEED)) * (1.0 - calm))
 	for _step in range(steps):
-		c.honda_vel += Vector3(0.0, -9.8, 0.0) * h
+		c.honda_vel += (Vector3(0.0, -9.8, 0.0) + headwind) * h
 		c.honda_vel *= exp(-(0.9 + 5.5 * calm) * h)
 		c.honda_pos += c.honda_vel * h
 		var d := c.honda_pos - hand
@@ -1774,8 +1969,14 @@ static func _blend_pose(pose: Dictionary, layer: Dictionary, weight: float) -> v
 func _update_rope(dt: float) -> void:
 	# 当たり：魂の体（締めて巻きついている間は輪郭が形を決めるので外す）
 	var souls: Array = _soul_capsules() if (_t < T_CINCHED or _t >= T_FLING) else []
+	var started := Time.get_ticks_usec() if debug_profile else 0
 	for c: LassoCatch in _catches:
 		_update_catch_rope(c, dt, souls)
+	if debug_profile:
+		var spent := Time.get_ticks_usec() - started
+		debug_rope_usec += spent
+		debug_rope_frames += 1
+		debug_rope_peak_usec = maxi(debug_rope_peak_usec, spent)
 
 
 func _update_catch_rope(c: LassoCatch, dt: float, soul_colliders: Array) -> void:
@@ -1783,155 +1984,301 @@ func _update_catch_rope(c: LassoCatch, dt: float, soul_colliders: Array) -> void
 	var hand := _rider.grip_point(c.hand)
 	rope.hand = hand
 	var rider_basis := _rider.transform.basis.orthonormalized()
+	# 握った手から縄が出る向き
+	rope.hand_dir = rider_basis * _rider.hand_dir_local(c.hand)
+	rope.hand_clamp = 0.4
 	if rope.coil_visible:
 		rope.coil_transform = Transform3D(rider_basis * Basis(Vector3.UP, PI * 0.5), _rider.grip_point("L"))
 		rope.coil_radius = 0.15 * RIG_SCALE
 		rope.slack_bulge = rider_basis.z * 0.42 * RIG_SCALE
-	# 放す瞬間は、輪がハテナの体と帽子をすり抜けない
+	# 回して投げるあいだと、帰りに回すあいだは、輪がハテナの体と帽子をすり抜けない
 	var colliders: Array = soul_colliders.duplicate()
-	if _t > T_RELEASE - 0.3 and _t < T_RELEASE + 0.45:
+	if (_t >= T_WINDUP and _t < T_RELEASE + 0.45) or _t >= T_EXIT + 0.2:
 		colliders.append_array(_rider.colliders())
 	rope.capsules = colliders
 	rope.floor_y = _rope_floor_y if _t < T_FLING else StageConstants.FLOOR_TOP_Y
 	rope.honda_pinned = false
 	rope.stem_drag = 0.8
 	rope.loop_drag = 1.2
-	var k := RIG_SCALE
+	rope.loop_guide = 1.0
+	rope.loop_damping = 0.0
+	rope.stem_tension = 0.0
+	rope.wind = Vector3.ZERO
+	rope.flutter = 0.0
+	# 左手の束：投げると縄を送り出して減り、締めてたぐり寄せると戻る
+	var coil := COIL_FULL
 	if _t < T_WINDUP:
-		# 雲が飛ぶ間は、手から垂らした小さな輪がなびく
+		# 雲が飛ぶ間は、手から垂らした小さな輪がなびく（縄の腰で、輪は開いたまま）
 		rope.loop_mode = LassoRope.LoopMode.FREE
-		rope.loop_stiffness = 0.0
-		rope.stem_length = 0.42 * k
-		rope.loop_length = TAU * 0.3 * k
+		rope.stem_length = 0.42 * RIG_SCALE
+		rope.loop_length = TAU * 0.3 * RIG_SCALE
 	elif _t < T_RELEASE:
-		var theta := _theta0 + _twirl_integral(_t)
-		var grip_local := _rider.grip_local(c.hand)
-		var lift := _ss(_t, T_WINDUP, T_TWIRL)
-		var radius := lerpf(0.3, 0.46, lift) + 0.36 * _ss(_t, T_TWIRL, T_RELEASE - 0.3)
-		var spoke := lerpf(0.42, TWIRL_SPOKE, lift)
-		if _two_ropes:
-			radius = lerpf(0.3, 0.42, lift) + (TWIN_RADIUS - 0.42) * _ss(_t, T_TWIRL, T_RELEASE - 0.3)
-			spoke = lerpf(0.42, TWIN_SPOKE, lift)
-		var ring := _twirl_ring(theta, radius, spoke, grip_local, _knot_out(c.hand, TWIN_KNOT_OUT * lift))
-		_set_ring_targets(rope, ring.center, ring.u, ring.w, radius, true)
-		rope.loop_mode = LassoRope.LoopMode.SHAPED
-		rope.loop_stiffness = 0.24 * _ss(_t, T_WINDUP, T_WINDUP + 0.3)
-		rope.loop_length = TAU * radius * k
-		rope.stem_length = hand.distance_to(_rider.transform * ring.honda)
-		c.release_center = _rider.transform * ring.center
-		c.release_u = (rider_basis * ring.u).normalized()
-		c.release_radius = radius * k
-	elif _t < T_OVER_HEADS:
-		# 飛ぶ：輪は開きながら弧を描いて魂の頭の上へ。先が少し持ち上がり、着く前に水平へ戻って、
-		# 2 人をまとめる輪なら 2 人の並ぶ向きへ大きく広がる
-		var s := _seg(_t, T_RELEASE, T_OVER_HEADS)
-		var e := 1.0 - pow(1.0 - s, 1.55)
-		var over := c.target + Vector3.UP * OVER_HEADS
-		var control := (c.release_center + over) * 0.5 + Vector3.UP * 1.6
-		var center := _quad_bezier(c.release_center, control, over, e)
-		var u := _flat(over - c.release_center)
-		var tilt := deg_to_rad(lerpf(-TWIRL_DROOP_DEG, 0.0, s) + 26.0 * sin(PI * minf(s * 1.15, 1.0)))
-		var w := Vector3.UP.cross(u).normalized()
-		var u_t := (u * cos(tilt) + Vector3.UP * sin(tilt)).normalized()
-		var radius := lerpf(c.release_radius, c.open_b, _ss(s, 0.0, 0.62))
-		var widen := _ss(s, 0.3, 1.0)
-		for i in range(LassoRope.LOOP_COUNT):
-			var phi := TAU * float(i) / float(LassoRope.LOOP_COUNT)
-			var round_point := center + (-u_t * cos(phi) + w * sin(phi)) * radius
-			rope.loop_targets[i] = round_point.lerp(_open_loop_point(c, center, i, c.open_a, c.open_b, 0.0), widen)
-		rope.loop_mode = LassoRope.LoopMode.SHAPED
-		rope.loop_stiffness = lerpf(0.14, 0.3, _ss(s, 0.55, 1.0))
-		rope.loop_length = lerpf(TAU * radius, _ellipse_perimeter(c.open_a, c.open_b), widen)
-		rope.stem_length = hand.distance_to(rope.loop_targets[0]) * 1.03 + 0.35
-		rope.stem_drag = 1.9
+		_twirl_rope(c, dt)
 	elif _t < T_CINCH:
-		# 落ちる：広げた輪が魂のまわりをすり抜けて胸の高さへ（2 人の高さが違えば、そのぶん傾く）
-		var s := _seg(_t, T_OVER_HEADS, T_CINCH)
-		var top := c.target + Vector3.UP * OVER_HEADS
-		var band := c.target + Vector3.UP * BAND_Y
-		var center := top.lerp(band, s * s)
-		for i in range(LassoRope.LOOP_COUNT):
-			rope.loop_targets[i] = _open_loop_point(c, center, i, c.open_a, c.open_b, c.slope * s)
-		rope.loop_mode = LassoRope.LoopMode.SHAPED
-		rope.loop_stiffness = 0.32
-		rope.loop_length = _ellipse_perimeter(c.open_a, c.open_b)
-		rope.stem_length = hand.distance_to(rope.loop_targets[0]) * 1.06 + 0.3
-		rope.stem_drag = 1.5
+		coil = lerpf(COIL_FULL, COIL_PAID, _flight_rope(c))
 	elif _t < T_FLING:
-		# 締める：輪が縮んで魂を引き寄せ、帯になって巻きついたまま（結び目は束に付いて動く）
-		var pull := _ss(_t, T_CINCH + 0.02, T_CINCHED)
-		var half := Vector2(c.open_a, c.open_b).lerp(c.band_half, pull)
-		var band_targets := _band_targets(c, half, c.slope * (1.0 - pull))
-		for i in range(LassoRope.LOOP_COUNT):
-			rope.loop_targets[i] = band_targets[i]
-		rope.loop_mode = LassoRope.LoopMode.BOUND if pull >= 1.0 else LassoRope.LoopMode.SHAPED
-		rope.loop_stiffness = lerpf(0.42, 0.9, pull)
-		# 締めている間は輪郭より少し短くして張らせる（長いと縄がたわんで波打つ）
-		rope.loop_length = _band_length(half) * lerpf(0.95, 1.0, pull)
-		var honda := c.bundle * _honda_local(c)
-		if _t >= T_CINCHED:
-			rope.honda_pinned = true
-			rope.honda_target = honda
-		if c.pendulum_started:
-			rope.stem_length = c.rope_len
-		else:
-			# 締めた直後は縄がたるみ、引いた瞬間にぴんと張る
-			rope.stem_length = hand.distance_to(honda) * lerpf(1.1, 1.02, _seg(_t, T_CINCH, T_YANK)) + 0.12
+		_cinch_rope(c)
+		coil = lerpf(COIL_PAID, COIL_FULL, _ss(_t, T_CINCH, T_YANK + 0.5))
 	else:
-		var s_open := _seg(_t, T_FLING, T_FLING + 0.3)
-		if s_open < 1.0:
-			# 放す：輪が開いて魂から外れ、勢いのまま前へ流れる
-			var center := c.bundle * Vector3(0.0, BAND_Y, 0.0) + (Basis(Vector3.UP, _cloud_yaw) * Vector3(0.0, 0.4, 1.6)) * s_open
-			var u := _flat(c.bundle * _honda_local(c) - center)
-			var w := Vector3.UP.cross(u).normalized()
-			var radius := lerpf(maxf(c.band_half.x, 0.4), 1.5 if c.players.size() > 1 else 0.9, _ss(s_open, 0.0, 0.5))
-			_set_ring_targets(rope, center, u, w, radius, false)
-			rope.loop_mode = LassoRope.LoopMode.SHAPED
-			rope.loop_stiffness = 0.2 * (1.0 - s_open)
-			rope.loop_length = TAU * radius
-			rope.stem_length = hand.distance_to(center + u * radius) * 1.05 + 0.2
-			rope.stem_drag = 1.4
-		elif _t < T_EXIT + 0.2:
-			# たぐり寄せる：縄が縮み、輪は床をこすって手元へはね上がる
-			rope.loop_mode = LassoRope.LoopMode.FREE
-			rope.loop_stiffness = 0.0
-			rope.stem_length = maxf(0.42 * k, rope.stem_length - dt * 7.5)
-			rope.loop_length = maxf(TAU * 0.3 * k, rope.loop_length - dt * 9.0)
-			rope.stem_drag = 2.2
-			rope.loop_drag = 2.4
-		else:
-			# 空へ帰る：小さな輪を頭の上で回す
-			var twirl := _exit_twirl(_t)
-			var grip_local := _rider.grip_local(c.hand)
-			var radius := 0.34
-			var ring := _twirl_ring(float(twirl.theta), radius, 0.55, grip_local, _knot_out(c.hand, 0.16))
-			_set_ring_targets(rope, ring.center, ring.u, ring.w, radius, true)
-			rope.loop_mode = LassoRope.LoopMode.SHAPED
-			rope.loop_stiffness = 0.2 * _ss(_t, T_EXIT + 0.2, T_EXIT + 0.6)
-			rope.loop_length = TAU * radius * k
-			rope.stem_length = lerpf(rope.stem_length, hand.distance_to(_rider.transform * ring.honda), 1.0 - exp(-8.0 * dt))
+		coil = _release_rope(c, dt)
+	rope.coil_turns = lerpf(rope.coil_turns, coil, 1.0 - exp(-10.0 * dt))
 	rope.simulate(dt)
 	rope.rebuild_mesh()
 
 
-## 輪の目標：結び目（i = 0）が center − u·r、i が増えると w の側へ回る円。local なら ハテナの空間から変える。
-func _set_ring_targets(rope: LassoRope, center: Vector3, u: Vector3, w: Vector3, radius: float, local: bool) -> void:
-	var xform := _rider.transform
+## 回す：垂れた輪を外へ振り出しながら頭の上へ回し上げ、だんだん速く・大きく回す（輪は遠心力で開いて、奥へ伸びる）。
+func _twirl_rope(c: LassoCatch, dt: float) -> void:
+	var rope := c.rope
+	var theta := _theta0 + _twirl_integral(_t)
+	var lift := _ss(_t, T_WINDUP, T_TWIRL)
+	var radius := lerpf(0.3, 0.46, lift) + 0.36 * _ss(_t, T_TWIRL, T_RELEASE - 0.3)
+	var spoke := lerpf(0.42, TWIRL_SPOKE, lift)
+	if _two_ropes:
+		radius = lerpf(0.3, 0.42, lift) + (TWIN_RADIUS - 0.42) * _ss(_t, T_TWIRL, T_RELEASE - 0.3)
+		spoke = lerpf(0.42, TWIN_SPOKE, lift)
+	var omega := _twirl_rate(_t)
+	if c.hang_side == Vector3.ZERO:
+		c.hang_side = _hanging_side(rope)
+	var ring := _twirl_ring(c.hand, theta, lift, radius, _wand_dir(c.hand, _t), spoke, _twirl_tilt(_t), omega,
+		_knot_out(c.hand, TWIN_KNOT_OUT * lift), c.hang_side)
+	var center := _set_shape_targets(rope, _rider.transform, ring.honda, ring.axis, ring.side,
+		_teardrop(TAU * radius, float(ring.elong), float(ring.point)))
+	rope.loop_mode = LassoRope.LoopMode.SHAPED
+	rope.loop_stiffness = 0.16 * _ss(_t, T_WINDUP, T_WINDUP + 0.12)
+	rope.loop_damping = 0.3
+	rope.loop_length = LassoRope.perimeter(rope.loop_targets)
+	rope.stem_length = rope.hand.distance_to(rope.loop_targets[0]) * 1.03
+	rope.hand_clamp = 0.6
+	# 放す瞬間の輪を覚える（次のフレームで放すかもしれない）
+	if c.ring_prev.is_finite() and dt > 0.0:
+		c.release_vel = (center - c.ring_prev) / dt
+	c.ring_prev = center
+	c.release_time = _t
+	c.release_center = center
+	c.release_normal = (_rider.transform.basis.orthonormalized() * (ring.normal as Vector3)).normalized()
+	c.release_psi = _yaw_of(rope.loop_targets[0] - center)
+	c.release_spin = omega
+	c.release_radius = radius * RIG_SCALE
+	c.release_elong = float(ring.elong)
+	c.release_point = float(ring.point)
+	c.flight_ready = false
+
+
+## 飛ぶ：放した輪は、縦は重力に任せて落ち（放物線）、横は放した時の勢いのまま的の真上へ減速しながら進んで、締める
+## 時刻に魂の胸の高さへ着く。面は進む向きへ前のめり（前の端が先に落ちる）で飛び、着く前に水平へ戻る。回していた
+## 勢いで輪は面の中を回り続け、結び目がハテナの側へ回って止まる（幹に引かれる）。着く前に、2 人をまとめる輪は
+## 2 人の並ぶ向きへ大きく広がる。飛んだ割合（0〜1）を返す。
+func _flight_rope(c: LassoCatch) -> float:
+	var rope := c.rope
+	var span := maxf(T_CINCH - c.release_time, 0.1)
+	var age := _t - c.release_time
+	var s := clampf(age / span, 0.0, 1.0)
+	var band := c.target + Vector3.UP * BAND_Y
+	var from := Vector3(c.release_center.x, 0.0, c.release_center.z)
+	var to := Vector3(band.x, 0.0, band.z)
+	var reach := from.distance_to(to)
+	var aim := (to - from) / reach if reach > 0.05 else _flat(Basis(Vector3.UP, _cloud_yaw) * Vector3.BACK)
+	if not c.flight_ready:
+		c.flight_ready = true
+		# 面の中で回る角度：放した時の結び目の方位から、着くときの方位（ハテナの側）まで、回していた向きのまま
+		c.spin_total = wrapf(c.yaw0 + c.honda_angle - c.release_psi, -PI / 3.0, TAU - PI / 3.0)
+	# 横：放した時の速さの向きと的の向きを混ぜた向きへ飛び出し、的の真上へ減速しながら
+	var launch := Vector3(c.release_vel.x, 0.0, c.release_vel.z)
+	var heading := aim
+	if launch.length_squared() > 0.01:
+		var mixed := launch.normalized().lerp(aim, LAUNCH_AIM_TWIN if _two_ropes else LAUNCH_AIM)
+		heading = mixed.normalized() if mixed.length_squared() > 1e-6 else aim
+	var pace := reach / span
+	var speed := clampf(launch.length(), 1.2 * pace, 2.4 * pace)
+	var flat := _hermite(from, heading * speed, to, aim * (0.22 * pace), span, s)
+	# 縦：放物線。締める時刻にちょうど胸の高さへ
+	var rise := (band.y - c.release_center.y + 0.5 * 9.8 * span * span) / span
+	var center := Vector3(flat.x, c.release_center.y + rise * age - 0.5 * 9.8 * age * age, flat.z)
+	# 面の向き：進む向きへの前のめり（放した時の傾きから水平へ。落ちるときは前の端が先）と、横ゆれ
+	var fly := heading.lerp(aim, _ss(s, 0.0, 0.5)).normalized()
+	var nose_start := atan2(c.release_normal.dot(heading), c.release_normal.y)
+	var roll_start := asin(clampf(c.release_normal.dot(heading.cross(Vector3.UP)), -1.0, 1.0))
+	var nose := nose_start * (1.0 - _ss(s, 0.2, 0.78)) + deg_to_rad(7.0) * _bump(s, 0.6, 1.0)
+	var roll := roll_start * (1.0 - _ss(s, 0.0, 0.5)) + deg_to_rad(5.0) * sin(age * TAU * 2.3) * (1.0 - s) * _ss(s, 0.0, 0.15)
+	var normal := (Vector3.UP * cos(nose) + fly * sin(nose)).rotated(fly, roll).normalized()
+	var tilt := Basis(Quaternion(Vector3.UP, normal))
+	# 面の中の回り：回していた速さから始めて、だんだん止まる
+	var power := clampf(c.release_spin * span / maxf(c.spin_total, 0.3), 1.5, 6.0)
+	var psi := c.release_psi + c.spin_total * (1.0 - pow(1.0 - s, power))
+	# 形：しずく形の輪が開いて丸くなり、着く前に 2 人の並ぶ向きへ広がる
+	var radius := lerpf(c.release_radius, c.open_b, _ss(s, 0.0, 0.62))
+	var widen := _ss(s, 0.3, 1.0)
+	# 飛ぶあいだ、輪はわずかに伸び縮みする（遠心力で伸びていた輪が、放されて戻る揺れ）
+	var breathe := 0.07 * sin(age * TAU * 3.1) * (1.0 - s)
+	var drop := _teardrop(TAU * radius, lerpf(c.release_elong, 1.0, _ss(s, 0.1, 0.6)) + breathe, lerpf(c.release_point, 0.3, _ss(s, 0.0, 0.4)))
+	var middle := Vector2.ZERO
+	for p in drop:
+		middle += p
+	middle /= float(drop.size())
+	var inward := -Vector3(sin(psi), 0.0, cos(psi))
+	var side := Vector3.UP.cross(inward)
+	var open := _band_outline(c, psi - c.yaw0, Vector2(c.open_a, c.open_b))
+	var frame := Basis(Vector3.UP, c.yaw0)
+	var slope := c.slope * _ss(s, 0.6, 1.0)
+	var targets := rope.loop_targets
 	for i in range(LassoRope.LOOP_COUNT):
-		var phi := TAU * float(i) / float(LassoRope.LOOP_COUNT)
-		var p := center + (-u * cos(phi) + w * sin(phi)) * radius
-		rope.loop_targets[i] = xform * p if local else p
+		var d := drop[i] - middle
+		var q := open[i]
+		targets[i] = center + tilt * (inward * d.x + side * d.y).lerp(frame * Vector3(q.x, q.x * slope, q.y), widen)
+	rope.loop_mode = LassoRope.LoopMode.SHAPED
+	# 放した直後は形だけ保って勢いのまま飛び、着くころに的へ寄せる
+	rope.loop_stiffness = lerpf(0.1, 0.22, _ss(s, 0.45, 1.0))
+	rope.loop_guide = lerpf(0.4, 1.0, _ss(s, 0.3, 0.85))
+	rope.loop_damping = lerpf(0.12, 0.25, _ss(s, 0.4, 1.0))
+	rope.loop_length = LassoRope.perimeter(targets)
+	# 幹は手から送り出す：飛ぶにつれてたるみを増やして、飛ぶ輪を引き止めない
+	rope.stem_length = rope.hand.distance_to(targets[0]) * lerpf(1.03, 1.05, _ss(s, 0.0, 0.25)) + 0.3 * _ss(s, 0.0, 0.3)
+	rope.stem_drag = 1.6
+	rope.hand_clamp = 0.5
+	return s
+
+
+## 締める：引くと幹のたるみが抜け、輪が縮んで魂を引き寄せ、帯になって巻きつく。締め終えたら、結び目は束に付いて動く。
+## 吊り上げて運ぶあいだは、張った幹が向かい風でわずかにしなって、はためく。
+func _cinch_rope(c: LassoCatch) -> void:
+	var rope := c.rope
+	var pull := _ss(_t, T_CINCH + 0.02, T_CINCHED)
+	var half := Vector2(c.open_a, c.open_b).lerp(c.band_half, pull)
+	var band_targets := _band_targets(c, half, c.slope * (1.0 - pull))
+	# 引かれるのは結び目：縄が結び目をくぐって輪が縮むので、結び目の側は残り、輪の向こう側が寄ってきて魂に掛かる。
+	# それから結び目が魂へ寄って締まる（輪のまん中を、いったん結び目の側へずらす）
+	var knot_now := _band_point_at_angle(c.honda_angle, half)
+	var knot_open := _band_point_at_angle(c.honda_angle, Vector2(c.open_a, c.open_b))
+	var toward := knot_open.normalized() if knot_open.length_squared() > 1e-6 else Vector2.DOWN
+	var shift := maxf(0.0, minf(knot_open.length() - knot_now.length(), knot_now.length() - 0.38)) * (1.0 - _ss(pull, 0.5, 1.0))
+	var offset := c.bundle.basis * Vector3(toward.x, 0.0, toward.y) * shift
+	var targets := rope.loop_targets
+	for i in range(LassoRope.LOOP_COUNT):
+		targets[i] = band_targets[i] + offset
+	rope.loop_mode = LassoRope.LoopMode.BOUND if pull >= 1.0 else LassoRope.LoopMode.SHAPED
+	rope.loop_stiffness = lerpf(0.3, 0.9, pull)
+	rope.loop_damping = 0.3 * (1.0 - pull)
+	# 縮む間は輪郭より少し短くして張らせる（長いと縄がたわんで波打つ）
+	rope.loop_length = _band_length(half) * (1.0 - 0.05 * sin(PI * pull))
+	var honda := c.bundle * _honda_local(c)
+	var cinched := _t >= T_CINCHED
+	if cinched:
+		rope.honda_pinned = true
+		rope.honda_target = honda
+	var reach := rope.hand.distance_to(honda if cinched else rope.get_honda())
+	rope.hand_clamp = 0.3
+	if c.pendulum_started:
+		# 吊って運ぶ：重さで張った幹。速く飛ぶあいだは向かい風でわずかにしなって、はためく
+		rope.stem_length = c.rope_len * TAUT
+		rope.stem_tension = 0.02
+		rope.stem_drag = 1.2
+		rope.wind = Vector3(0.0, 0.0, -minf(_flow, 45.0))
+		rope.flutter = 0.6
+	else:
+		# 引く：まず幹のたるみが抜けてぴんと張り（びんと震える）、張った縄に引かれて輪が締まる。締めたあとも、
+		# たぐって張ったまま
+		var tight := _ss(_t, T_CINCH - 0.04, T_CINCH + 0.08)
+		rope.stem_length = reach * lerpf(1.05, TAUT, tight) + 0.3 * (1.0 - tight)
+		rope.stem_tension = 0.03 * tight
+
+
+## 投げつけて放したあと：輪がゆるんで開き、魂から外れて前へ流れる → たぐり寄せる（輪は丸いまま手元へ）→ 小さな輪を
+## 回しながら空へ帰る。左手の束の巻き数を返す。
+func _release_rope(c: LassoCatch, dt: float) -> float:
+	var rope := c.rope
+	var s_open := _seg(_t, T_FLING, T_FLING + 0.3)
+	if s_open < 1.0:
+		var center := c.bundle * Vector3(0.0, BAND_Y, 0.0) + (Basis(Vector3.UP, _cloud_yaw) * Vector3(0.0, 0.4, 1.6)) * s_open
+		var inward := -_flat(c.bundle * _honda_local(c) - center)
+		var radius := lerpf(maxf(c.band_half.x, 0.4), 1.5 if c.players.size() > 1 else 0.9, _ss(s_open, 0.0, 0.5))
+		_set_shape_targets(rope, Transform3D.IDENTITY, center - inward * radius, inward, Vector3.UP.cross(inward),
+			_teardrop(TAU * radius, 1.0, 0.3))
+		rope.loop_mode = LassoRope.LoopMode.SHAPED
+		# 振り抜いた勢いのまま輪が頭の上まで回っていかないよう、縄で引き止める（輪は魂から外れて、前へ少し流れるだけ）
+		rope.loop_stiffness = lerpf(0.3, 0.1, s_open)
+		rope.loop_damping = 0.45
+		rope.loop_length = TAU * radius
+		rope.stem_length = rope.hand.distance_to(center - inward * radius) * 1.02 + 0.1
+		rope.stem_drag = 3.0
+		return COIL_FULL - 0.6
+	if _t < T_EXIT + 0.2:
+		# たぐり寄せる：縄が結び目をくぐって輪が小さくなりながら、幹も縮んで、輪が手元へはね上がる
+		rope.loop_mode = LassoRope.LoopMode.FREE
+		rope.stem_length = lerpf(rope.stem_length, 0.42 * RIG_SCALE, 1.0 - exp(-7.0 * dt))
+		rope.loop_length = lerpf(rope.loop_length, TAU * 0.3 * RIG_SCALE, 1.0 - exp(-9.0 * dt))
+		rope.stem_drag = 2.2
+		rope.loop_drag = 2.4
+		return COIL_FULL + 0.4
+	# 空へ帰る：垂れた小さな輪を回し上げて、頭の上で回す
+	var twirl := _exit_twirl(_t)
+	var swing := _ss(_t, T_EXIT + 0.2, T_EXIT + 0.6)
+	var radius := 0.34
+	if rope.loop_mode == LassoRope.LoopMode.FREE:
+		c.hang_side = _hanging_side(rope)
+	# 幹は帽子と「？」の上まで届く長さ（小さな輪が帽子に掛からない）
+	var ring := _twirl_ring(c.hand, float(twirl.theta), swing, radius, _spoke_dir(c.hand, float(twirl.theta), swing),
+		lerpf(0.42, 0.95, swing), deg_to_rad(10.0), float(twirl.omega), _knot_out(c.hand, 0.16 * swing), c.hang_side)
+	_set_shape_targets(rope, _rider.transform, ring.honda, ring.axis, ring.side,
+		_teardrop(TAU * radius, float(ring.elong), float(ring.point)))
+	rope.loop_mode = LassoRope.LoopMode.SHAPED
+	rope.loop_stiffness = 0.16 * swing
+	rope.loop_damping = 0.3
+	var settle := 1.0 - exp(-8.0 * dt)
+	rope.loop_length = lerpf(rope.loop_length, LassoRope.perimeter(rope.loop_targets), settle)
+	rope.stem_length = lerpf(rope.stem_length, rope.hand.distance_to(rope.loop_targets[0]) * 1.03, settle)
+	rope.hand_clamp = 0.6
+	return COIL_FULL
+
+
+## 垂れた輪の横の向き（ハテナの空間の水平の向き。輪の粒が結び目から回っていく側）。
+func _hanging_side(rope: LassoRope) -> Vector3:
+	var quarter := LassoRope.LOOP_COUNT / 4
+	var across := _rider.transform.basis.orthonormalized().inverse() * (rope.get_loop_point(quarter) - rope.get_loop_point(quarter * 3))
+	across.y = 0.0
+	return across.normalized() if across.length_squared() > 1e-4 else Vector3.RIGHT
+
+
+## 輪の目標：結び目 honda から axis（輪の奥へ）と side（横）の面に、輪郭 shape（_teardrop）を置く。xform で親の空間へ
+## 直す。目標の真ん中を返す。
+func _set_shape_targets(rope: LassoRope, xform: Transform3D, honda: Vector3, axis: Vector3, side: Vector3,
+		shape: PackedVector2Array) -> Vector3:
+	var targets := rope.loop_targets
+	var sum := Vector3.ZERO
+	for i in range(LassoRope.LOOP_COUNT):
+		var p := xform * (honda + axis * shape[i].x + side * shape[i].y)
+		targets[i] = p
+		sum += p
+	return sum / float(LassoRope.LOOP_COUNT)
 
 
 ## 締めていく帯の輪郭（束の空間から GameWorld のローカルへ）。結び目から等間隔。half は今の帯の大きさ、
 ## slope は 2 人の高さの差の残り（締め終わると 0）。
 func _band_targets(c: LassoCatch, half: Vector2, slope: float) -> PackedVector3Array:
-	var contour := _band_contour(LassoRope.LOOP_COUNT, c.honda_angle, half)
+	var contour := _band_outline(c, c.honda_angle, half)
 	var out := PackedVector3Array()
 	out.resize(LassoRope.LOOP_COUNT)
 	for i in range(LassoRope.LOOP_COUNT):
 		var p := contour[i]
 		out[i] = c.bundle * Vector3(p.x, BAND_Y + p.x * slope, p.y)
+	return out
+
+
+## 帯の輪郭（_band_contour）。同じ大きさ・同じ結び目の角度のあいだは作り直さない。幅と奥行きが同じなら円。
+func _band_outline(c: LassoCatch, start_angle: float, half: Vector2) -> PackedVector2Array:
+	var key := Vector3(start_angle, half.x, half.y)
+	if c.band_cache.size() == LassoRope.LOOP_COUNT and c.band_key.is_equal_approx(key):
+		return c.band_cache
+	var out: PackedVector2Array
+	if absf(half.x - half.y) < 1e-3:
+		out = PackedVector2Array()
+		out.resize(LassoRope.LOOP_COUNT)
+		for i in range(LassoRope.LOOP_COUNT):
+			var angle := start_angle - TAU * float(i) / float(LassoRope.LOOP_COUNT)
+			out[i] = Vector2(sin(angle), cos(angle)) * half.y
+	else:
+		out = _band_contour(LassoRope.LOOP_COUNT, start_angle, half)
+	c.band_key = key
+	c.band_cache = out
 	return out
 
 
@@ -2005,6 +2352,24 @@ func _lowest_eye_y(eye: Vector3) -> float:
 func _shot(t: float) -> Dictionary:
 	var k := RIG_SCALE
 	var cloud_basis := Basis(Vector3.UP, _cloud_yaw)
+	if (debug_view == "side" or debug_view == "top") and t >= T_CLOUD_ARRIVE - 0.3 and t < T_YANK + 0.6:
+		# 確かめ用：投げる向きの真横（side）か真上（top）から、ハテナと魂と縄を丸ごと見る
+		var across := cloud_basis * Vector3.RIGHT
+		var look := -across if debug_view == "side" else Vector3(0.0, -1.0, 0.0) + cloud_basis * Vector3(0.0, 0.0, 0.02)
+		var wide := _fit(_hatena_points() + _soul_points(), look, 46.0, 1.25, 6.0)
+		wide["follow"] = 30.0
+		wide["aim"] = 30.0
+		return wide
+	if debug_view == "fling" and t >= T_DESCEND and t < T_END:
+		# 確かめ用：投げつけて放し、たぐり寄せて帰るまでを、ハテナの真横から縄ごと見る
+		var points := _hatena_points()
+		for c: LassoCatch in _catches:
+			points.append(c.rope.get_honda())
+			points.append(c.rope.get_loop_center())
+		var near := _fit(points, -(cloud_basis * Vector3(-0.8, 0.25, 0.55)).normalized(), 46.0, 1.3, 5.0)
+		near["follow"] = 30.0
+		near["aim"] = 30.0
+		return near
 	if not debug_view.is_empty() and t >= T_CLOUD_ARRIVE - 0.3 and t < T_YANK + 0.6:
 		var side_sign := 1.0 if debug_view == "hatena_left" else -1.0
 		var debug_eye := _cloud_pos + cloud_basis * (Vector3(3.6 * side_sign, 1.3, 1.2) * k)
@@ -2073,10 +2438,11 @@ func _stage_points() -> Array:
 		out.append(p + Vector3.DOWN * 1.2)
 	var mid: Vector3 = (_soul_rise[1] + _soul_rise[2]) * 0.5
 	var hatena := Transform3D(Basis(Vector3.UP, _yaw_of(mid - _cloud_hover)).scaled(Vector3.ONE * RIG_SCALE), _cloud_hover)
-	# 両手の縄は左右へ広げて回すので、そのぶん横に広く
+	# 両手の縄は左右へ広げて回すので、そのぶん横に広く。回す輪は前が下がった面で回るので、うしろで高く上がる分だけ
+	# 上にゆとりを取る
 	var half_x := 2.4 if _two_ropes else 1.6
 	for x: float in [-half_x, half_x]:
-		for y: float in [-0.35, 2.5]:
+		for y: float in [-0.35, 3.1]:
 			for z: float in [-0.9, 0.9]:
 				out.append(hatena * Vector3(x, y, z))
 	for c: LassoCatch in _catches:

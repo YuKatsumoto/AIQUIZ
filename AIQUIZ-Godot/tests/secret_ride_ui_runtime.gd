@@ -24,6 +24,8 @@ func _ready() -> void:
 
 
 func run() -> void:
+	# ママチャリは廃止中（RideData.retired）。このテストのあいだだけ戻して、作ったものが動くことを確かめる。
+	RideData.retired = []
 	get_tree().root.size = SIZE
 	DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(OUT))
 	gs = QuizManager.game_state

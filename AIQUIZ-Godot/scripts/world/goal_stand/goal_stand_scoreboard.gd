@@ -60,6 +60,7 @@ const HAZARD_DEEP := Color("#2a0505")
 const HAZARD_INK := Color("#160404")
 const ARM_UP := 2.55
 const PORTRAIT := Vector2i(560, 560)
+const FinaleSafety = preload("res://scripts/core/finale_safety.gd")
 ## Viewport textures have no mipmaps. A chain of half-size SubViewports rebuilds
 ## them on the GPU whenever the board redraws, so the LED shader can filter the
 ## board properly far away instead of shimmering.
@@ -95,6 +96,8 @@ var _clock := 0.0
 var _cutin_started := -1.0
 var _cutin_english := false
 var _actors := {}
+## 判定の前に、カットインの姿を先に作ったか（_prepare_cutin）。
+var _cutin_prepared := false
 var _mip_frames := 0
 var _programme: MenuLedProgram = null
 var _programme_phase := Programme.NONE
@@ -208,6 +211,12 @@ func sync(state: QuizGameState, clock: float, animate: bool = true, verdict_winn
 	if _programme_phase == Programme.LEAD_IN and not _programme.is_lead_in():
 		_programme_phase = Programme.PLAYING
 		wanted = 0
+	if state.result_presentation_active and wanted == 0 and cutin_player == 0 \
+			and _programme_phase == Programme.NONE:
+		_prepare_cutin(state)
+	elif _cutin_prepared and cutin_player == 0 and not state.result_presentation_active:
+		# 結果発表が判定の前に終わった：先に描き始めていた姿を止める。
+		_end_cutin()
 	if wanted != cutin_player:
 		if wanted == 0:
 			_end_cutin()
@@ -307,11 +316,15 @@ func totals() -> Array[int]:
 
 # ------------------------------------------------------------------ cut-in
 
+## カットインに姿を映すプレイヤー。「SUDDEN DEATH!」と種目発表には姿がない。
+## 結果発表の安全レベルが 2 のとき（FinaleSafety）は、姿（3D の小さな画面）を出さない。
 func _cutin_players() -> Array[int]:
 	var players: Array[int] = []
+	if not FinaleSafety.portrait_allowed():
+		return players
 	if cutin_player == DRAW:
 		players.assign([1, 2])
-	elif cutin_player != 0:
+	elif cutin_player in [1, 2]:
 		players.append(cutin_player)
 	return players
 
@@ -320,18 +333,12 @@ func _start_cutin(state: QuizGameState, who: int, clock: float) -> void:
 	_end_cutin()
 	cutin_player = who
 	_cutin_started = clock
+	FinaleSafety.mark("cutin", {"who": who})
 	cutin_sudden_death = who in [1, 2] and state.sudden_death_winner == who
 	_cutin_english = state.use_english_ui
 	_title_text = state.sudden_death_title
 	for player in _cutin_players():
-		var hat := state.p1_hat if player == 1 else state.p2_hat
-		var skin_code := state.get_display_skin_key(player)
-		var actor: Dictionary = _actors.get(player, {})
-		if actor.is_empty() or int(actor.hat) != hat or str(actor.get("skin", "")) != skin_code:
-			if not actor.is_empty():
-				(actor.viewport as SubViewport).queue_free()
-			actor = _build_actor(player, hat, state.get_display_skin(player), skin_code)
-			_actors[player] = actor
+		var actor := _ensure_actor(state, player)
 		(actor.viewport as SubViewport).render_target_update_mode = SubViewport.UPDATE_ALWAYS
 		_pose_actor(player, 0.0)
 
@@ -339,9 +346,49 @@ func _start_cutin(state: QuizGameState, who: int, clock: float) -> void:
 func _end_cutin() -> void:
 	for actor: Dictionary in _actors.values():
 		(actor.viewport as SubViewport).render_target_update_mode = SubViewport.UPDATE_DISABLED
+		actor["prepared"] = false
 	cutin_player = 0
 	cutin_sudden_death = false
 	_cutin_started = -1.0
+	_cutin_prepared = false
+
+
+## player の姿（今の帽子とスキン）。まだ無いか、帽子やスキンが変わっていたら作り直す。
+func _ensure_actor(state: QuizGameState, player: int) -> Dictionary:
+	var hat := state.p1_hat if player == 1 else state.p2_hat
+	var skin_code := state.get_display_skin_key(player)
+	var actor: Dictionary = _actors.get(player, {})
+	if actor.is_empty() or int(actor.hat) != hat or str(actor.get("skin", "")) != skin_code:
+		if not actor.is_empty():
+			(actor.viewport as SubViewport).queue_free()
+		actor = _build_actor(player, hat, state.get_display_skin(player), skin_code)
+		_actors[player] = actor
+	return actor
+
+
+## 結果発表が始まったら、判定を待たずにカットインの姿を作って描いておく（1 フレームに 1 人ずつ）。
+## 以前は判定（WIN / DRAW）のフレームで小さな画面（SubViewport）を作り、その場で初めて描いていた。
+## 判定のフレームは看板・HUD・観客・紙吹雪が一度に動き出すので、そこに新しい画面づくりを重ねない。
+## ・ふだん：作って 1 回だけ描き、判定まで止めておく。
+## ・安全レベル 1 以上（FinaleSafety）：作ったときから描き続ける。判定のフレームで GPU の仕事が増えない。
+func _prepare_cutin(state: QuizGameState) -> void:
+	if _cutin_prepared or not FinaleSafety.portrait_allowed():
+		return
+	var players: Array[int] = [1, 2]
+	if state.result_winner in [1, 2]:
+		players.assign([state.result_winner])
+	for player: int in players:
+		var actor: Dictionary = _actors.get(player, {})
+		if not actor.is_empty() and bool(actor.get("prepared", false)):
+			continue
+		actor = _ensure_actor(state, player)
+		actor["prepared"] = true
+		_pose_actor(player, 0.0)
+		(actor.viewport as SubViewport).render_target_update_mode = SubViewport.UPDATE_ALWAYS \
+			if FinaleSafety.level >= FinaleSafety.LEVEL_HARDENED else SubViewport.UPDATE_ONCE
+		FinaleSafety.mark("portrait_ready", {"player": player})
+		return
+	_cutin_prepared = true
 
 
 func _build_actor(player: int, hat: int, skin: Dictionary = {}, skin_code: String = "") -> Dictionary:

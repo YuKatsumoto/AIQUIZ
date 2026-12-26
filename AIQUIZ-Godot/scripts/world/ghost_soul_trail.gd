@@ -53,6 +53,14 @@ func step(delta: float, anchor: Vector3, scale_factor: float = 1.0) -> void:
 	_rebuild(scale_factor)
 
 
+## 試合開始の覆いの下で、尾を一度描く：尾は動いたぶんしか形ができないので、短い尾を置く。
+## 形（頂点の並び）は本番と同じ。次に step を呼ぶと、ふだんどおり古い点から消える。
+func show_for_prewarm(from: Vector3, to: Vector3, scale_factor: float = 1.0) -> void:
+	_points = [from, from.lerp(to, 0.5), to]
+	_ages = [lifetime * 0.5, lifetime * 0.25, 0.0]
+	_rebuild(scale_factor)
+
+
 func clear() -> void:
 	_points.clear()
 	_ages.clear()

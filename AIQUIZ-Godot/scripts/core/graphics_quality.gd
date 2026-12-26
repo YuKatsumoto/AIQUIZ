@@ -51,6 +51,22 @@ const MOBILE_ADAPTIVE_STEP: float = 0.05
 const MOBILE_ADAPTIVE_MIN_TARGET_FPS: float = 30.0
 ## Over budget even at the floor for this long: logged once per viewport (until it recovers).
 const MOBILE_OVER_BUDGET_LOG_SEC: float = 10.0
+## デスクトップの「軽量」「標準」「高画質」も GPU に合わせて 3D の描画倍率を下げる。守るのは 60fps
+## （FPS上限がそれより低ければその値）だけで、間に合っている PC では画質ごとの倍率から動かない。
+## 間に合わない PC（古い GPU・内蔵 GPU・4K の画面）は、この下限まで FSR で縮めて描く。
+const DESKTOP_ADAPTIVE_MIN_SCALE: float = 0.5
+const DESKTOP_ADAPTIVE_STEP: float = 0.05
+const DESKTOP_ADAPTIVE_MAX_TARGET_FPS: float = 60.0
+const DESKTOP_ADAPTIVE_MIN_TARGET_FPS: float = 30.0
+## 下げるときは、GPU 時間が予算をどれだけ超えたかに比べて一度に下げる（狙いは予算のこの割合）。
+## 見込みが外れて足りなければ、次の計測でもう一度下げる。
+const DESKTOP_ADAPTIVE_DROP_MARGIN: float = 0.92
+## GPU 時間のうち、倍率を下げても減らない分（影・頂点・粒子の計算）の見込み。RTX 5070・「高画質」・1080p の
+## 実測は約 55%（等倍 1.55 ms → 半分の倍率 1.03 ms）。画素で決まる GPU ではもっと小さいので、控えめに見る。
+const DESKTOP_ADAPTIVE_FIXED_SHARE: float = 0.4
+## 下限の倍率でも GPU 時間が予算のこの倍を超えていたら、その画質はこの PC には重すぎる
+## （desktop_floor_over_sec。画質を一段下げるかは PerformanceGovernor が決める）。
+const DESKTOP_TIER_TOO_HEAVY_RATIO: float = 1.25
 ## Mobile directional shadow atlas (only lights that keep shadows on mobile use it).
 const MOBILE_DIRECTIONAL_SHADOW_ATLAS: int = 2048
 ## Scene-placed GPUParticles3D on mobile emit this share of their authored amount. Code that
@@ -61,13 +77,17 @@ const PARTICLES_SCALED_META := &"graphics_quality_particles_scaled"
 const PARTICLES_RATIO_META := &"graphics_quality_particle_ratio"
 const SkyCloudClock = preload("res://scripts/core/sky_cloud_clock.gd")
 
-## Viewport instance id -> adaptive state. Only Ultra text viewports (the root
-## Window in a match, the menu background) register.
+## Viewport instance id -> adaptive state. Text viewports (the root Window in a
+## match, the menu background) register: desktop Ultra adapts its supersample,
+## the other desktop tiers and mobile adapt their FSR scale.
 static var _adaptive: Dictionary = {}
 ## Tests and benchmarks can impose a budget (ms) to emulate a slower GPU.
 static var adaptive_budget_override_ms: float = 0.0
 ## -1 until _fsr_supported() reads the renderer (it cannot change while the game runs).
 static var _fsr_supported_cache: int = -1
+## デスクトップで、画質（rank）ごとに最後に落ち着いた 3D の描画倍率。次に作るビューポート（次の試合）は
+## ここから始める。一度も下げていない PC では空のままで、いつも画質ごとの倍率から始まる。
+static var _desktop_proven: Dictionary = {}
 
 
 func _ready() -> void:
@@ -128,11 +148,28 @@ func _process(delta: float) -> void:
 		return
 	var now: float = Time.get_ticks_msec() / 1000.0
 	var budget: float = adaptive_frame_budget_ms()
+	var desktop_budget: float = desktop_tier_budget_ms()
+	var covered: bool = _screen_covered()
 	for id: int in _adaptive.keys():
 		var entry: Dictionary = _adaptive[id]
 		var viewport := (entry["ref"] as WeakRef).get_ref() as Viewport
 		if viewport == null or not viewport.is_inside_tree():
 			_adaptive.erase(id)
+			continue
+		var desktop: bool = bool(entry.get("desktop", false))
+		if covered:
+			# 覆いの下（起動の準備・試合の読み込み）は、試し描きで本番より重い。
+			entry["floor_over_since"] = -1.0
+			if desktop:
+				# そこで測ると、間に合う PC まで試合の頭で倍率を下げてしまう。覆いが開いてから測り直す。
+				entry["settle_until"] = maxf(float(entry["settle_until"]), now + ADAPTIVE_SETTLE_SEC)
+				_restart_adaptive_window(entry, now)
+				continue
+		if desktop and viewport.get_camera_3d() == null:
+			# 3D を描いていない（メニューにいる間の、試合の画面）。2D だけの軽い GPU 時間で測ると、
+			# 試合で下げた倍率が上限まで戻ってしまい、次の試合の頭がまた重くなる。
+			entry["floor_over_since"] = -1.0
+			_restart_adaptive_window(entry, now)
 			continue
 		if now < float(entry["settle_until"]):
 			_restart_adaptive_window(entry, now)
@@ -149,17 +186,38 @@ func _process(delta: float) -> void:
 		var median: float = samples[samples.size() / 2]
 		var scale: float = entry["scale"]
 		var min_scale: float = float(entry.get("min", 1.0))
-		var next: float = adaptive_next_scale(
-			scale, entry["max"], median, budget, now >= float(entry["hold_until"]),
-			min_scale, float(entry.get("step", ADAPTIVE_STEP))
+		var step: float = float(entry.get("step", ADAPTIVE_STEP))
+		var may_rise: bool = now >= float(entry["hold_until"])
+		var entry_budget: float = desktop_budget if desktop else budget
+		var next: float = (
+			desktop_next_scale(scale, entry["max"], median, entry_budget, may_rise, min_scale, step)
+			if desktop
+			else adaptive_next_scale(scale, entry["max"], median, entry_budget, may_rise, min_scale, step)
 		)
+		entry["median_ms"] = median
+		entry["budget_ms"] = entry_budget
 		if bool(entry.get("mobile", false)):
 			_watch_mobile_over_budget(viewport, entry, scale <= min_scale + 0.001 and median > budget, median, budget, now)
+		elif not covered:
+			# 「最高画質」も、等倍まで下げて 60fps に大きく届かないなら重すぎる。
+			_watch_desktop_floor(
+				entry, scale <= min_scale + 0.001 and median > desktop_budget * DESKTOP_TIER_TOO_HEAVY_RATIO, now
+			)
 		if next < scale:
 			entry["hold_until"] = now + ADAPTIVE_UP_HOLD_SEC
 		if not is_equal_approx(next, scale):
 			_set_adaptive_scale(viewport, entry, next, now)
 		_restart_adaptive_window(entry, now)
+
+
+## 画面が覆われている間（起動の準備、場面の切り替え）か。autoload は名前で引く：このスクリプトは
+## エディターのプレビュー（@tool）からも読まれ、そこでは autoload の実体が無い。
+func _screen_covered() -> bool:
+	var transition := get_node_or_null(^"/root/SceneTransition")
+	if transition != null and transition.has_method(&"is_transitioning") and bool(transition.call(&"is_transitioning")):
+		return true
+	var manager := get_node_or_null(^"/root/GameManager")
+	return manager != null and manager.get(&"startup_loading") == true
 
 
 ## The supersample to use next, given the current one, its cap, the averaged
@@ -185,9 +243,45 @@ static func adaptive_next_scale(
 	return scale
 
 
+## デスクトップの「軽量」「標準」「高画質」の、次の 3D の描画倍率。予算を超えたら、超えた割合に比べて
+## 一度に下げる（1 段ずつでは、弱い GPU が遊べる倍率に届くまで何秒もかかる）。上げるのは 1 段ずつ
+## （adaptive_next_scale と同じ）。Pure so it can be tested.
+static func desktop_next_scale(
+	scale: float,
+	max_scale: float,
+	average_ms: float,
+	budget_ms: float,
+	may_rise: bool,
+	min_scale: float = DESKTOP_ADAPTIVE_MIN_SCALE,
+	step: float = DESKTOP_ADAPTIVE_STEP
+) -> float:
+	if average_ms > budget_ms and scale > min_scale:
+		# 画素で決まる分だけが、倍率の 2 乗で減る。
+		var ratio: float = budget_ms * DESKTOP_ADAPTIVE_DROP_MARGIN / average_ms
+		var pixel_part: float = maxf(0.0, (ratio - DESKTOP_ADAPTIVE_FIXED_SHARE) / (1.0 - DESKTOP_ADAPTIVE_FIXED_SHARE))
+		var wanted: float = scale * sqrt(pixel_part)
+		var stepped: float = floorf(wanted / step + 0.001) * step
+		return _snap_scale(clampf(minf(stepped, scale - step), min_scale, max_scale), step)
+	return adaptive_next_scale(scale, max_scale, average_ms, budget_ms, may_rise, min_scale, step)
+
+
 ## Fine steps would drift off the 0.05 grid by float error; quarter steps are exact.
 static func _snap_scale(value: float, step: float) -> float:
 	return snappedf(value, 0.01) if step < ADAPTIVE_STEP else value
+
+
+## デスクトップの「軽量」「標準」「高画質」の GPU 時間の予算（ms）。守るフレームレートは、画面の
+## リフレッシュレートと FPS上限（Engine.max_fps）の小さいほうで、多くても 60fps、少なくても 30fps。
+## 144Hz の画面で 100fps しか出ない PC の解像度までは下げない。
+static func desktop_tier_budget_ms() -> float:
+	if adaptive_budget_override_ms > 0.0:
+		return adaptive_budget_override_ms
+	var refresh: float = DisplayServer.screen_get_refresh_rate()
+	var target: float = refresh if refresh > 0.0 else DESKTOP_ADAPTIVE_MAX_TARGET_FPS
+	if Engine.max_fps > 0:
+		target = minf(target, float(Engine.max_fps))
+	target = clampf(target, DESKTOP_ADAPTIVE_MIN_TARGET_FPS, DESKTOP_ADAPTIVE_MAX_TARGET_FPS)
+	return 1000.0 / target * ADAPTIVE_BUDGET_SHARE
 
 
 static func adaptive_frame_budget_ms() -> float:
@@ -211,25 +305,46 @@ static func adaptive_scale(viewport: Viewport) -> float:
 	return float(entry.get("scale", -1.0))
 
 
+## tier はデスクトップの「軽量」「標準」「高画質」の rank（それ以外は -1）。
+## shared は、画面いっぱいに描くビューポート（試合の画面・メニューの背景）か。落ち着いた倍率を
+## _desktop_proven で持ち回る。小さなプレビューは軽いので、持ち回らない（上限から始めて自分で測る）。
 static func _register_adaptive(
 	viewport: Viewport,
 	max_scale: float,
 	min_scale: float = 1.0,
 	step: float = ADAPTIVE_STEP,
-	mobile: bool = false
+	mobile: bool = false,
+	tier: int = -1,
+	shared: bool = false
 ) -> float:
 	var id: int = viewport.get_instance_id()
 	var now: float = Time.get_ticks_msec() / 1000.0
 	var entry: Dictionary = _adaptive.get(id, {})
+	var known: bool = entry.has("scale")
+	var start: float = float(entry.get("scale", max_scale))
+	if tier >= 0:
+		if not known and shared:
+			# 新しいビューポート（最初の試合・戻ってきたメニュー）は、この画質で最後に落ち着いた倍率から始める。
+			start = float(_desktop_proven.get(tier, max_scale))
+		elif tier > int(entry.get("tier", tier)):
+			# 画質を上げたときは、その画質の倍率から測り直す（低い画質の倍率を持ち越さない）。
+			start = max_scale
+	elif known and bool(entry.get("desktop", false)):
+		# 「高画質」以下から「最高画質」へ：これまでどおり上限から始める。
+		start = max_scale
 	# A re-apply (window resize) keeps what the GPU already proved it can hold.
-	var scale: float = clampf(float(entry.get("scale", max_scale)), min_scale, max_scale)
-	entry["settle_until"] = now + (ADAPTIVE_SETTLE_SEC if entry.has("scale") else ADAPTIVE_START_SETTLE_SEC)
+	var scale: float = clampf(start, min_scale, max_scale)
+	entry["settle_until"] = now + (ADAPTIVE_SETTLE_SEC if known else ADAPTIVE_START_SETTLE_SEC)
 	entry["ref"] = weakref(viewport)
 	entry["max"] = max_scale
 	entry["min"] = min_scale
 	entry["step"] = step
 	entry["mobile"] = mobile
+	entry["desktop"] = tier >= 0
+	entry["tier"] = tier
+	entry["shared"] = shared
 	entry["scale"] = scale
+	entry["floor_over_since"] = -1.0
 	if not entry.has("hold_until"):
 		entry["hold_until"] = 0.0
 	_restart_adaptive_window(entry, now)
@@ -249,6 +364,12 @@ static func _set_adaptive_scale(viewport: Viewport, entry: Dictionary, scale: fl
 		# Mobile keeps FSR and FXAA at every scale (apply_text_viewport).
 		_set_3d_scaling(viewport, Viewport.SCALING_3D_MODE_FSR, scale)
 		return
+	if bool(entry.get("desktop", false)):
+		# MSAA とスクリーンスペース AA は画質のまま（MSAA を変えると材質の描画の部品をすべて作り直す）。
+		if bool(entry.get("shared", false)):
+			_desktop_proven[int(entry.get("tier", -1))] = scale
+		_set_3d_scaling(viewport, _desktop_scaling_mode(scale), scale)
+		return
 	_set_3d_scaling(viewport, Viewport.SCALING_3D_MODE_BILINEAR, scale)
 	# MSAA stays as chosen for the cap (changing it would rebuild every material
 	# pipeline); SMAA returns whenever the supersample falls below 1.5x.
@@ -262,6 +383,47 @@ static func _set_adaptive_scale(viewport: Viewport, entry: Dictionary, scale: fl
 static func _restart_adaptive_window(entry: Dictionary, now: float) -> void:
 	entry["samples"] = PackedFloat32Array()
 	entry["window_start"] = now
+
+
+## 等倍は bilinear のまま（FSR は縮めたときだけ。等倍の FSR はシャープ化だけが掛かる）。
+static func _desktop_scaling_mode(scale: float) -> Viewport.Scaling3DMode:
+	return Viewport.SCALING_3D_MODE_FSR if scale < 0.999 else Viewport.SCALING_3D_MODE_BILINEAR
+
+
+## 下限の倍率でも GPU が大きく間に合っていない状態が、いつから続いているか。
+static func _watch_desktop_floor(entry: Dictionary, over: bool, now: float) -> void:
+	if not over:
+		entry["floor_over_since"] = -1.0
+	elif float(entry.get("floor_over_since", -1.0)) < 0.0:
+		entry["floor_over_since"] = now
+
+
+## デスクトップで、このビューポートが下限の倍率でも GPU が間に合わない状態が続いている秒数
+## （そうでなければ 0）。続くなら、いまの画質はこの PC には重すぎる。
+static func desktop_floor_over_sec(viewport: Viewport) -> float:
+	if viewport == null:
+		return 0.0
+	var entry: Dictionary = _adaptive.get(viewport.get_instance_id(), {})
+	var since: float = float(entry.get("floor_over_since", -1.0))
+	if bool(entry.get("mobile", false)) or since < 0.0:
+		return 0.0
+	return Time.get_ticks_msec() / 1000.0 - since
+
+
+## 記録と調査用：いまの倍率と、最後に測った GPU 時間（ms、中央値）と予算。追従していなければ空。
+static func adaptive_report(viewport: Viewport) -> Dictionary:
+	if viewport == null:
+		return {}
+	var entry: Dictionary = _adaptive.get(viewport.get_instance_id(), {})
+	if entry.is_empty():
+		return {}
+	return {
+		"scale": snappedf(float(entry.get("scale", 1.0)), 0.01),
+		"max": float(entry.get("max", 1.0)),
+		"min": float(entry.get("min", 1.0)),
+		"gpu_ms": snappedf(float(entry.get("median_ms", 0.0)), 0.01),
+		"budget_ms": snappedf(float(entry.get("budget_ms", 0.0)), 0.01),
+	}
 
 
 ## The scale cannot drop further and the GPU still misses the budget: the device is too hot
@@ -288,6 +450,16 @@ static func _watch_mobile_over_budget(
 
 static func normalize(value: String) -> String:
 	return value if value in VALID_QUALITIES else BALANCED
+
+
+## はじめて起動した PC の画質。内蔵 GPU（と、GPU を使わない描画・仮想の GPU）は「バランス」で始める。
+## 「高」は 1.25 倍のスーパーサンプリングや卵の流体シミュレーションを使い、内蔵 GPU には重すぎる。
+## adapter_type は RenderingServer.get_video_adapter_type()。種類が分からない GPU は「高」のまま。
+static func desktop_default(adapter_type: int) -> String:
+	if adapter_type in [RenderingDevice.DEVICE_TYPE_INTEGRATED_GPU, RenderingDevice.DEVICE_TYPE_VIRTUAL_GPU,
+			RenderingDevice.DEVICE_TYPE_CPU]:
+		return BALANCED
+	return HIGH
 
 
 static func rank(value: String) -> int:
@@ -402,13 +574,14 @@ static func gameplay_shadow_enabled(value: String) -> bool:
 	return not is_mobile_target() and normalize(value) != LOW
 
 
-static func apply_text_viewport(viewport: Viewport, value: String) -> void:
+## full_screen は、画面いっぱいに描く SubViewport（メニューの背景）に渡す。ウィンドウそのもの
+## （試合の画面）は渡さなくてもそう扱う。デスクトップで、GPU に合わせて落ち着いた 3D の描画倍率を
+## 次の試合・次のメニューに引き継ぐ（_register_adaptive の shared）。
+static func apply_text_viewport(viewport: Viewport, value: String, full_screen: bool = false) -> void:
 	if viewport == null:
 		return
 	var quality: String = normalize(value)
 	viewport.msaa_2d = Viewport.MSAA_DISABLED
-	if quality != ULTRA and not is_mobile_target():
-		_unregister_adaptive(viewport)
 	if is_mobile_target():
 		# The tier sets the cap; the GPU time then picks the scale between the floor and it
 		# (see _process), which also backs off as the phone heats up.
@@ -422,12 +595,6 @@ static func apply_text_viewport(viewport: Viewport, value: String) -> void:
 		viewport.msaa_3d = Viewport.MSAA_2X if is_at_least(quality, HIGH) else Viewport.MSAA_DISABLED
 	else:
 		match quality:
-			LOW:
-				_set_3d_scaling(viewport, Viewport.SCALING_3D_MODE_FSR, 0.70)
-				viewport.msaa_3d = Viewport.MSAA_DISABLED
-			BALANCED:
-				_set_3d_scaling(viewport, Viewport.SCALING_3D_MODE_FSR, 0.85)
-				viewport.msaa_3d = Viewport.MSAA_2X
 			ULTRA:
 				# Supersampling also resolves Label3D glyphs and far texture detail
 				# that MSAA/SMAA cannot reach. The 4K budget is only the cap: the
@@ -443,8 +610,18 @@ static func apply_text_viewport(viewport: Viewport, value: String) -> void:
 					Viewport.MSAA_2X if max_scale >= ULTRA_LIGHT_AA_MIN_SCALE else Viewport.MSAA_4X
 				)
 			_:
-				_set_3d_scaling(viewport, Viewport.SCALING_3D_MODE_BILINEAR, 1.0)
-				viewport.msaa_3d = Viewport.MSAA_4X
+				# 軽量 0.70・標準 0.85（FSR）・高画質 1.0（等倍）が上限。GPU が 60fps に間に合わない
+				# PC だけ、そこから下限まで下がる（see _process）。
+				var cap: float = desktop_text_viewport_scale(quality)
+				var tier_scale: float = _register_adaptive(
+					viewport, cap, minf(cap, DESKTOP_ADAPTIVE_MIN_SCALE), DESKTOP_ADAPTIVE_STEP, false, rank(quality),
+					full_screen or viewport is Window
+				)
+				_set_3d_scaling(viewport, _desktop_scaling_mode(tier_scale), tier_scale)
+				viewport.msaa_3d = (
+					Viewport.MSAA_DISABLED if quality == LOW
+					else (Viewport.MSAA_2X if quality == BALANCED else Viewport.MSAA_4X)
+				)
 	viewport.screen_space_aa = (
 		Viewport.SCREEN_SPACE_AA_FXAA
 		if quality == LOW or is_mobile_target()
@@ -457,6 +634,17 @@ static func apply_text_viewport(viewport: Viewport, value: String) -> void:
 	# Godot 4.6ではSubViewportのdebanding切替時に共有フォントアトラスが一時的に
 	# 黒く描画される場合があるため、文字を含むViewportでは常に無効化する。
 	viewport.use_debanding = false
+
+
+## デスクトップの「軽量」「標準」「高画質」の 3D の描画倍率（GPU が間に合っているときの値）。
+static func desktop_text_viewport_scale(value: String) -> float:
+	match normalize(value):
+		LOW:
+			return 0.70
+		BALANCED:
+			return 0.85
+		_:
+			return 1.0
 
 
 ## The FSR cap of a mobile text viewport (the match window, the menu background).

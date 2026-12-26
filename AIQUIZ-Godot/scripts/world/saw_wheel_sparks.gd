@@ -29,19 +29,7 @@ func setup(controller: SawChaseController) -> void:
 	var mesh := _spark_mesh()
 	var with_lights := not GraphicsQuality.is_mobile_target()
 	for bone: int in controller.wheel_bones:
-		var particles := GPUParticles3D.new()
-		particles.name = "Sparks_" + controller.skeleton.get_bone_name(bone)
-		particles.top_level = true # world-aligned, so the spray direction is given in world space
-		particles.amount = GraphicsQuality.particle_amount(SPARK_AMOUNT, GameManager.graphics_quality)
-		particles.lifetime = SPARK_LIFETIME
-		particles.randomness = 0.5
-		particles.local_coords = false
-		particles.visibility_aabb = AABB(Vector3(-3.0, -2.0, -3.0), Vector3(6.0, 4.0, 6.0))
-		particles.transform_align = GPUParticles3D.TRANSFORM_ALIGN_Z_BILLBOARD_Y_TO_VELOCITY
-		particles.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-		particles.process_material = _material
-		particles.draw_pass_1 = mesh
-		particles.emitting = false
+		var particles := _make_emitter("Sparks_" + controller.skeleton.get_bone_name(bone), _material, mesh)
 		add_child(particles)
 		_emitters.append(particles)
 		if with_lights:
@@ -55,6 +43,38 @@ func setup(controller: SawChaseController) -> void:
 			light.visible = false
 			add_child(light)
 			_lights.append(light)
+
+static func _make_emitter(emitter_name: String, motion: ParticleProcessMaterial, mesh: Mesh) -> GPUParticles3D:
+	var particles := GPUParticles3D.new()
+	particles.name = emitter_name
+	particles.top_level = true # world-aligned, so the spray direction is given in world space
+	particles.amount = GraphicsQuality.particle_amount(SPARK_AMOUNT, GameManager.graphics_quality)
+	particles.lifetime = SPARK_LIFETIME
+	particles.randomness = 0.5
+	particles.local_coords = false
+	particles.visibility_aabb = AABB(Vector3(-3.0, -2.0, -3.0), Vector3(6.0, 4.0, 6.0))
+	particles.transform_align = GPUParticles3D.TRANSFORM_ALIGN_Z_BILLBOARD_Y_TO_VELOCITY
+	particles.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	particles.process_material = motion
+	particles.draw_pass_1 = mesh
+	particles.emitting = false
+	return particles
+
+
+## 試合開始の覆いの下で、火花を一度描く：火花はのこぎりが走り出すまで出ないので、描いておかないと、
+## 走り出した瞬間に描画の部品を作って、新しい PC ではそこで止まる。のこぎりのモデルは出番まで読み込まない
+## ので、同じ作りの火花をカメラの前に 1 つ置いて返す。呼んだ側が、描いたあと捨てる（材質は
+## PipelineWatch.keep_materials が持ち続ける）。
+static func make_render_prewarm_emitter(camera: Camera3D) -> GPUParticles3D:
+	if camera == null or not is_instance_valid(camera):
+		return null
+	var particles := _make_emitter("SawSparksPrewarm", _spark_motion(), _spark_mesh())
+	camera.add_child(particles)
+	particles.global_transform = Transform3D(Basis.IDENTITY, camera.global_transform * Vector3(0.0, -0.6, -4.0))
+	particles.amount_ratio = 1.0
+	particles.emitting = true
+	return particles
+
 
 func _process(dt: float) -> void:
 	if _controller == null or _controller.skeleton == null or dt <= 0.0: return
@@ -98,7 +118,7 @@ func travel_world() -> Vector3:
 func spark_ratio() -> float:
 	return clampf((absf(_speed) - SPARK_START_SPEED) / (SPARK_FULL_SPEED - SPARK_START_SPEED), 0.0, 1.0)
 
-func _spark_motion() -> ParticleProcessMaterial:
+static func _spark_motion() -> ParticleProcessMaterial:
 	var motion := ParticleProcessMaterial.new()
 	motion.direction = Vector3(0.0, SPARK_RISE, -1.0).normalized()
 	motion.spread = 26.0
@@ -126,7 +146,7 @@ func _spark_motion() -> ParticleProcessMaterial:
 	return motion
 
 ## A thin glowing streak, stretched along the velocity by the emitter's transform align.
-func _spark_mesh() -> QuadMesh:
+static func _spark_mesh() -> QuadMesh:
 	var mesh := QuadMesh.new()
 	mesh.size = Vector2(0.04, 0.22)
 	var material := StandardMaterial3D.new()

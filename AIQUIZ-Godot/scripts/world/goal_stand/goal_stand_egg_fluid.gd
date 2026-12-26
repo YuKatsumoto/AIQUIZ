@@ -20,6 +20,7 @@ extends Node3D
 const COMPUTE_PATH := "res://shaders/goal_stand_egg_fluid.glsl"
 const SURFACE_SHADER := preload("res://shaders/goal_stand_egg_fluid_surface.gdshader")
 const QualityRules = preload("res://scripts/core/graphics_quality.gd")
+const FinaleSafety = preload("res://scripts/core/finale_safety.gd")
 
 const SIM_DT := 1.0 / 120.0
 const MAX_SUBSTEPS := 2
@@ -45,6 +46,13 @@ const LIFE := 12.0
 const S_CORR := 0.12
 const RELAXATION := 600.0
 const GRAVITY := -9.8
+## 粒が出ている間、1 フレームが SLOW_FRAME_MSEC を超えるフレームが SLOW_FRAMES 回続いたら（20 fps を
+## 下回り続けたら）、流体をやめる。GPU に重すぎる PC で、結果発表が固まり続けないようにするため。
+const SLOW_FRAME_MSEC := 50.0
+const SLOW_FRAMES := 20
+
+## この起動のあいだに「重すぎる」と分かってやめた。次の試合でも作らない（中身は自前のしぶきに戻る）。
+static var too_slow := false
 
 var quality := QualityRules.HIGH
 var capacity := 4096
@@ -81,11 +89,21 @@ var _clock := 0.0
 var _shape_centres := PackedVector3Array()
 var _deck_point := Vector3.ZERO
 var _readback := PackedByteArray()
+var _stopped := false
+var _slow_frames := 0
+var _last_update_usec := 0
+var _last_emit_clock := -1000.0
 
 
 ## Whether this quality and machine run the fluid at all (no node needed).
+## 内蔵 GPU では動かさない（設定で「高」を選んでいても。QualityRules.desktop_default と同じ見分け方）。
+## 結果発表の安全レベルが 1 以上の PC でも動かさない（FinaleSafety。画質を「高」に戻しても変わらない）：
+## 判定が出た瞬間にこの流体の場が画面に入り、そのフレームで GPU が固まって落ちる PC があった。
 static func wanted(level: String, mobile: bool) -> bool:
-	return DETAIL.has(level) and not mobile and RenderingServer.get_rendering_device() != null \
+	if not FinaleSafety.fluid_allowed():
+		return false
+	return DETAIL.has(level) and not mobile and not too_slow and RenderingServer.get_rendering_device() != null \
+		and QualityRules.desktop_default(RenderingServer.get_video_adapter_type()) == QualityRules.HIGH \
 		and ResourceLoader.exists(COMPUTE_PATH)
 
 
@@ -133,7 +151,7 @@ func is_supported() -> bool:
 
 
 func is_simulation_ready() -> bool:
-	return _uses_gpu and _rd_ready
+	return _uses_gpu and _rd_ready and not _stopped
 
 
 ## Particles for an egg that broke at `frame` (origin on the surface, +Y the normal,
@@ -155,6 +173,7 @@ func emit(frame: Transform3D, reach: float, normal_speed: float, tangential: Vec
 	_spawns.append(record)
 	_head = (_head + amount) % capacity
 	emitted += amount
+	_last_emit_clock = _clock
 	return float(amount) * pow(spacing, 3.0)
 
 
@@ -162,6 +181,8 @@ func update(delta: float) -> void:
 	if not is_simulation_ready():
 		return
 	_clock += delta
+	if _too_slow_to_keep():
+		return
 	_place_field()
 	_accumulator = minf(_accumulator + delta, SIM_DT * float(MAX_SUBSTEPS))
 	var substeps := int(floor(_accumulator / SIM_DT + 0.0001))
@@ -217,6 +238,30 @@ func update(delta: float) -> void:
 	steps += substeps
 	_surface_material.set_shader_parameter("grid_origin", _origin)
 	RenderingServer.call_on_render_thread(_rd_step.bind(params.to_byte_array(), substeps))
+
+
+## 粒が出ている間のフレームの長さを見て、重すぎたら流体をやめる（やめたら true）。
+## 描画の部品づくりで 1〜2 フレーム止まるのは数えない（続けて SLOW_FRAMES 回のときだけ）。
+func _too_slow_to_keep() -> bool:
+	var now := Time.get_ticks_usec()
+	var frame_ms := float(now - _last_update_usec) / 1000.0 if _last_update_usec > 0 else 0.0
+	_last_update_usec = now
+	var live := _clock - _last_emit_clock < LIFE
+	_slow_frames = slow_streak(_slow_frames, frame_ms, live and not get_tree().paused)
+	if _slow_frames < SLOW_FRAMES:
+		return false
+	too_slow = true
+	_stopped = true
+	_spawns.clear()
+	if _surface != null:
+		_surface.visible = false
+	print("[GoalStandEggFluid] turned off: %d frames in a row over %.0f ms" % [SLOW_FRAMES, SLOW_FRAME_MSEC])
+	return true
+
+
+## 遅いフレームが続いた数。counting でないとき（粒が出ていない・一時停止中）と、間に合ったフレームで 0 に戻る。
+static func slow_streak(streak: int, frame_ms: float, counting: bool) -> int:
+	return streak + 1 if counting and frame_ms > SLOW_FRAME_MSEC else 0
 
 
 ## The field follows the deck (or, on a draw, the body), from just under the deck up.

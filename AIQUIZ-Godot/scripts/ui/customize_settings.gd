@@ -508,7 +508,8 @@ func _apply_touch_layout() -> void:
 	for button: Button in [_skin_player_btn_p1, _skin_player_btn_p2, _emote_player_btn_p1, _emote_player_btn_p2, _wall_reset_button]:
 		MobileUi.ensure_touch_size(button, true)
 	for button: Button in [_hat_prev_button, _hat_next_button, _secret_ride_button, _back_button]:
-		MobileUi.ensure_touch_size(button)
+		if button:
+			MobileUi.ensure_touch_size(button)
 	for button: Button in _emote_slot_btns:
 		MobileUi.ensure_touch_size(button)
 		# 「1」「2」「3」のキーの絵は出さない（タップで選び、選ぶと左のプレビューで踊る）
@@ -795,6 +796,10 @@ func _build_skin_panel() -> void:
 	_hat_next_button.custom_minimum_size = Vector2(56.0, 46.0)
 	_hat_next_button.pressed.connect(_on_hat_next)
 	hat_row.add_child(_hat_next_button)
+
+	# 乗り物が廃止中のあいだは、「シークレット」の欄そのものを出さない。
+	if RideData.is_retired(RideData.RIDE_MAMACHARI):
+		return
 
 	_skin_panel.add_child(HSeparator.new())
 

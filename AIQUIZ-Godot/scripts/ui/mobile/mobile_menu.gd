@@ -39,10 +39,8 @@ static func is_back_event(event: InputEvent) -> bool:
 	return event.is_action_pressed("ui_cancel")
 
 
-## トップ画面で何も開いていないときの「もどる」：終了の確認を出す（スマホだけ）。
+## トップ画面で何も開いていないときの「もどる」／Esc：終了の確認を出す（スマホもデスクトップも）。
 static func request_quit_confirm() -> void:
-	if not is_touch_ui():
-		return
 	var lifecycle := _root_node("MobileLifecycle")
 	if lifecycle != null and lifecycle.has_method("request_quit_confirm"):
 		lifecycle.call("request_quit_confirm")

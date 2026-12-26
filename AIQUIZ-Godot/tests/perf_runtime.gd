@@ -48,6 +48,11 @@ var _aborted := false
 var _done := false
 var _unfocused_frames := 0
 var _pre_enter_snapshot: Dictionary = {}
+## 遅い PC のまね（--frame_delay_ms：試合に入ってから毎フレーム待つ。--verdict_stall_ms：勝敗が出るフレームで 1 回だけ止まる）。
+var _frame_delay_ms := 0
+var _verdict_stall_ms := 0
+var _verdict_stalled := false
+var _last_state_logged := ""
 
 
 func configure(i: Dictionary, a: Dictionary) -> void:
@@ -69,6 +74,18 @@ func _process(_delta: float) -> void:
 		_aborted = true
 		_err("watchdog: run exceeded %d s, writing partial results" % int((_deadline_ms - _t0_ms) / 1000))
 		_finish()
+	if gs != null and sampler != null and sampler.phase == PHASE_PLAY:
+		if String(gs.game_state) != _last_state_logged:
+			_last_state_logged = String(gs.game_state)
+			_log("state %s at %s (fps %d, quality %s, render %s)" % [_last_state_logged, Time.get_time_string_from_system(), Engine.get_frames_per_second(),
+				GameManager.graphics_quality, JSON.stringify(GraphicsQuality.adaptive_report(get_tree().root))])
+		if _frame_delay_ms > 0:
+			OS.delay_msec(_frame_delay_ms)
+		if _verdict_stall_ms > 0 and not _verdict_stalled and gs.result_presentation_active \
+				and gs.result_ceremony_elapsed >= QuizGameState.RESULT_VERDICT_TIME - 0.02:
+			_verdict_stalled = true
+			_log("verdict: stalling this frame for %d ms" % _verdict_stall_ms)
+			OS.delay_msec(_verdict_stall_ms)
 
 
 func _err(message: String) -> void:
@@ -96,6 +113,13 @@ func _run() -> void:
 	_deadline_ms = _t0_ms + Util.arg_int(args, "watchdog_seconds", default_limit) * 1000
 	gs = QuizManager.game_state
 	seed(Util.arg_int(args, "seed", 1234))
+	# --gpu_budget_ms=<ms>: 遅い GPU の代わりに、3D の描画倍率の追従に小さい予算を渡す
+	# （GraphicsQuality.adaptive_budget_override_ms。倍率が下がり、下限でも超えれば画質が一段下がる）。
+	var gpu_budget := Util.arg_float(args, "gpu_budget_ms", 0.0)
+	if gpu_budget > 0.0:
+		GraphicsQuality.adaptive_budget_override_ms = gpu_budget
+	_frame_delay_ms = Util.arg_int(args, "frame_delay_ms", 0)
+	_verdict_stall_ms = Util.arg_int(args, "verdict_stall_ms", 0)
 	_setup_window()
 	sampler = SamplerScript.new()
 	sampler.name = "PerfSampler"
@@ -105,6 +129,9 @@ func _run() -> void:
 	autoplay.rush = String(args.get("rush", "1")) != "0"
 	autoplay.wrong_every = Util.arg_int(args, "wrong_every", 0)
 	autoplay.ocean_at = Util.arg_int(args, "ocean_at", -1)
+	autoplay.p2_enabled = String(args.get("p2", "0")) == "1"
+	autoplay.p2_wrong_wall = Util.arg_int(args, "p2_wrong_wall", -1)
+	autoplay.p2_ghost_charge = String(args.get("p2_ghost_charge", "0")) == "1"
 	var recorder := GameManager.get_node_or_null("HitchRecorder")
 	if recorder != null and String(args.get("trace_visuals", "0")) == "1":
 		recorder.set("trace_new_visuals", true)
@@ -185,7 +212,20 @@ func _boot_to_menu() -> bool:
 	_log("main menu ready (%.1fs)" % timings["boot_to_menu_s"])
 	sampler.phase = PHASE_MENU
 	await _wait_seconds(Util.arg_float(args, "menu_settle_seconds", 3.0))
+	await _save_shot("menu")
 	return true
+
+
+## --shot_dir=<フォルダ>: メニュー（待ち時間の終わり）と試合中（PLAYING の 8 秒後）の画面を PNG で残す。
+func _save_shot(shot_name: String) -> void:
+	var dir := String(args.get("shot_dir", ""))
+	if dir.is_empty() or DisplayServer.get_name() == "headless":
+		return
+	await RenderingServer.frame_post_draw
+	var image := get_viewport().get_texture().get_image()
+	if image != null:
+		DirAccess.make_dir_recursive_absolute(dir)
+		image.save_png(dir.path_join("%s_%s.png" % [label(), shot_name]))
 
 
 func _menu_ready() -> bool:
@@ -305,6 +345,7 @@ func _start_match(match_no: int, snapshot_before_enter: bool) -> bool:
 		"ready_to_playing_s": Util.r2(float(t_play - t_ready) / 1000.0),
 	}
 	_log("match %d PLAYING (menu->world %.1fs, world->ready %.1fs)" % [match_no, float(t_world - t_start) / 1000.0, float(t_ready - t_world) / 1000.0])
+	_log("match %d start: quality %s render %s" % [match_no, GameManager.graphics_quality, JSON.stringify(GraphicsQuality.adaptive_report(get_tree().root))])
 	return true
 
 
@@ -349,8 +390,12 @@ func _run_endless() -> void:
 	var start_ms := Time.get_ticks_msec()
 	var end_reason := ""
 	var last_logged := -1
+	var shot_taken := false
 	while not _aborted:
 		await get_tree().process_frame
+		if not shot_taken and Time.get_ticks_msec() - start_ms >= 8000:
+			shot_taken = true
+			await _save_shot("play")
 		if gs.current_wall_index != last_logged and gs.current_wall_index % 5 == 0:
 			last_logged = gs.current_wall_index
 			_log("endless wall %d, fps %d, nodes %d" % [gs.current_wall_index, Engine.get_frames_per_second(), int(Performance.get_monitor(Performance.OBJECT_NODE_COUNT))])
@@ -372,7 +417,22 @@ func _run_endless() -> void:
 	var tail := Util.arg_float(args, "tail_seconds", 0.0)
 	if tail > 0.0 and not _aborted:
 		_log("recording %.0fs after the end (%s)" % [tail, end_reason])
-		await _wait_seconds(tail)
+		# --tail_after_clear=<秒>：結果発表が終わって（CLEAR・GAME_OVER）からこの秒数たったら、tail を待たずに終える。
+		var after_clear := Util.arg_float(args, "tail_after_clear", 0.0)
+		if after_clear <= 0.0:
+			await _wait_seconds(tail)
+		else:
+			var tail_start := Time.get_ticks_msec()
+			var clear_since := -1
+			while not _aborted and float(Time.get_ticks_msec() - tail_start) / 1000.0 < tail:
+				await get_tree().process_frame
+				var ended := gs.game_state in [Constants.STATE_CLEAR, Constants.STATE_GAME_OVER] and not gs.is_elimination_result_pending()
+				if not ended:
+					clear_since = -1
+				elif clear_since < 0:
+					clear_since = Time.get_ticks_msec()
+				elif float(Time.get_ticks_msec() - clear_since) / 1000.0 >= after_clear:
+					break
 	var end_snapshot := _snapshot(true, "endless_end")
 	sampler.recording = false
 	result["endless"] = _summarize_endless(end_reason, play_seconds, target_walls, end_snapshot)
@@ -457,6 +517,8 @@ func _run_multimatch() -> void:
 		var hp := gs.get_player_hp(1)
 		autoplay.set_enabled(false)
 		_log("match %d played: walls %d hp %d (%s)" % [m, walls_passed, hp, end_reason])
+		_log("match %d: quality %s render %s" % [
+			m, GameManager.graphics_quality, JSON.stringify(GraphicsQuality.adaptive_report(get_tree().root))])
 		if end_reason != "play_seconds":
 			_err("match %d ended early: %s" % [m, end_reason])
 		var left := await _leave_match(m)
@@ -486,6 +548,12 @@ func _menu_visit(visit: int, seconds: float) -> Dictionary:
 	_log("menu visit %d: nodes %d objects %d orphans %d resources %d static %.1fMB" % [
 		visit, snap["perf"]["node_count"], snap["perf"]["object_count"], snap["perf"]["orphan_node_count"],
 		snap["perf"]["resource_count"], snap["perf"]["memory_static_mb"]])
+	var menu := get_tree().current_scene
+	var live: Viewport = menu.get("live_viewport") as Viewport if menu != null else null
+	_log("menu visit %d: quality %s chosen %s render %s" % [
+		visit, GameManager.graphics_quality, str(GameManager.graphics_quality_chosen),
+		JSON.stringify(GraphicsQuality.adaptive_report(live)) if live != null else "{}"])
+	await _save_shot("menu_visit_%d" % visit)
 	return {"visit": visit, "after_match": visit - 1, "frames": _window_stats(idx), "snapshot": snap}
 
 

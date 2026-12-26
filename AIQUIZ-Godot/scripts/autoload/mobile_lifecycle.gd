@@ -116,7 +116,20 @@ func _notification(what: int) -> void:
 			_leave_background()
 
 
+## While the quit dialog is open the keyboard belongs to it: Esc closes it and every other key is
+## swallowed, so the menu underneath does not react. (The Android back gesture closes it in _on_back.)
+func _input(event: InputEvent) -> void:
+	if not is_quit_confirm_open() or not event is InputEventKey:
+		return
+	get_viewport().set_input_as_handled()
+	var key := event as InputEventKey
+	if key.pressed and not key.echo and key.keycode == KEY_ESCAPE:
+		close_quit_confirm()
+
+
 ## Shows "ゲームを終了しますか？" with big buttons; 「終了する」 quits the app.
+## Phones open it with the back gesture at the top menu, desktop with Esc on the title screen
+## (main_menu.gd). The dialog itself works with the mobile target off.
 func request_quit_confirm() -> void:
 	if _quit_layer == null:
 		_build_quit_dialog()

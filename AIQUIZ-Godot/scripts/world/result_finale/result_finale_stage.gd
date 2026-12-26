@@ -13,6 +13,7 @@ const TOWER_SCENE := preload("res://assets/result_finale/score_tower.glb")
 const CROWN_SCENE := preload("res://assets/result_finale/crown.glb")
 const TIERS_SCENE := preload("res://assets/result_finale/tower_tiers.glb")
 const Motion = preload("res://scripts/world/result_finale/result_finale_motion.gd")
+const FinaleSafety = preload("res://scripts/core/finale_safety.gd")
 const P1_COLOR := Color(0.95, 0.55, 0.20)
 const P2_COLOR := Color(0.20, 0.65, 0.90)
 const HANDOFF := 0.18
@@ -660,6 +661,19 @@ func _update_effects(elapsed: float) -> void:
 	var palette_for := func(player_index: int) -> Array:
 		return [player_color(player_index), ResultFinaleEffects.GOLD, ResultFinaleEffects.WHITE,
 			ResultFinaleEffects.PINK, ResultFinaleEffects.MINT]
+	if FinaleSafety.early_effects and _latch("early_effects", elapsed >= 0.6):
+		# 切り分け用（TESTOPIA_FINALE_EARLY=1）：判定より前に、花火と大砲の紙吹雪を一度描いておく。
+		# 判定の後で落ちなくなれば「初めて描くこと」が引き金、ここで落ちれば「描くこと自体」が引き金。
+		FinaleSafety.mark("early_effects")
+		# 画面の外だと描かれないので、いま映しているカメラの正面に出す。
+		var early_at := to_global(Vector3(-4.5, 9.5, -15.0))
+		var camera := get_viewport().get_camera_3d()
+		if camera != null:
+			early_at = camera.global_position - camera.global_basis.z * 14.0
+		_effects.firework(early_at, ResultFinaleEffects.GOLD, elapsed)
+		var early_muzzles: Array[Node3D] = []
+		early_muzzles.assign(_towers[1].muzzles)
+		_effects.burst_confetti(early_muzzles, palette_for.call(1), elapsed)
 	if _latch("confetti", elapsed >= Motion.VERDICT + 0.02):
 		for player_index in [1, 2]:
 			if _draw or player_index == _winner:

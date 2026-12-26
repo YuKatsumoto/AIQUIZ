@@ -18,6 +18,8 @@
 | `versus_cutin_in` | オンライン対戦の VS カットインの入り（パネル・稲妻・VS の着地・名前の帯まで、時刻を合わせた 1 本） | `assets/audio/sfx/online/versus_cutin_in.ogg` |
 | `versus_charge` | VS の覆いの静止画のあいだ（ゲーム画面を組み立てている間）の溜めの唸り。開く演出で消す | `assets/audio/sfx/online/versus_charge.ogg` |
 | `versus_reveal` / `versus_reveal_short` | VS の覆いが稲妻で割れて開く演出（3.20 秒／「みじかい」2.20 秒） | `assets/audio/sfx/online/versus_reveal*.ogg` |
+| `bike_bell` | ママチャリ（シークレットの乗り物）に乗っているとき、ジャンプのキーを押した瞬間のベル「チリンチリン」（−7 dB。2人目は音程 1.07 倍。ジャンプはそのまま。`docs/mamachari_motion.md`） | `assets/audio/sfx/game/bike_bell.ogg`（合成） |
+| `bike_skid` | ママチャリで切り返しすぎてタイヤが滑り、車体が倒れる（見た目だけの転倒）ときの「ズザッ…ガシャン」（−9 dB） | `assets/audio/sfx/game/bike_skid.ogg`（合成） |
 
 | `score_drum_roll` | 2人用のスコアタワーで、得点の集計が始まる 2.0 秒から塔が登り切る 6.3 秒までのドラムロール（4.3 秒） | `assets/audio/sfx/se_lab/score_roll.ogg`（効果音ラボ「ドラムロール」） |
 | `score_drum_finish` | 6.3 秒の静寂のあと、判定の 6.9 秒に鳴るロールの締めの一打（約3秒） | `assets/audio/sfx/se_lab/score_roll_finish.ogg`（効果音ラボ「ロールの締め」） |

@@ -8,6 +8,7 @@ extends Node3D
 ##
 ## 壁・プレイヤー・演出は各レイヤー（MenuPreviewLayer / GamePlayLayer）が別に持つ。
 
+const DoorDebrisPiece := preload("res://scripts/world/door_debris_piece.gd")
 const QualityRules = preload("res://scripts/core/graphics_quality.gd")
 const CONVEYOR_FLOOR_SHADER: Shader = preload("res://shaders/conveyor_belt_floor.gdshader")
 const MOBILE_OCEAN_SHADER: Shader = preload("res://shaders/ocean_mobile.gdshader")
@@ -136,6 +137,8 @@ var _atmosphere: Node3D = null
 
 var _floor_belt_material: ShaderMaterial = null
 var _floor_collision_body: StaticBody3D = null
+## 扉の破片だけが乗る、流れるベルト（set_debris_belt_speed が最初に使うときに作る）。
+var _debris_belt_body: StaticBody3D = null
 var _running_rails: ConveyorRails = null
 var _floor_rail_left: MeshInstance3D = null
 var _floor_rail_right: MeshInstance3D = null
@@ -248,6 +251,7 @@ func _clear_built_stage() -> void:
 	_running_rails = null
 	_floor_belt_material = null
 	_floor_collision_body = null
+	_debris_belt_body = null
 	_floor_rail_left = null
 	_floor_rail_right = null
 	_conveyor_roller_front = null
@@ -535,6 +539,25 @@ func _setup_floor_collision() -> void:
 	# コリジョン上面を FLOOR_TOP_Y（床上面）に合わせる
 	_floor_collision_body.position = Vector3(0, half_thickness - COL_HEIGHT * 0.5, 0)
 	floor_mesh.add_child(_floor_collision_body)
+
+
+## 扉の破片が乗るベルトを、手前（-Z）へ speed m/s で流す（DoorDebrisCourse が物理フレームごとに呼ぶ）。
+## 床の当たり（層 1）を流すとラグドールや爆散まで流れてしまうので、破片だけの層に同じ形の板を重ねる。
+## 形は床の当たりと共有しているので、床の長さ（set_floor_geometry）にもそのまま合う。
+func set_debris_belt_speed(speed: float) -> void:
+	if not is_instance_valid(_debris_belt_body):
+		if not is_instance_valid(_floor_collision_body):
+			return
+		_debris_belt_body = StaticBody3D.new()
+		_debris_belt_body.name = "DebrisBelt"
+		_debris_belt_body.collision_layer = DoorDebrisPiece.BELT_LAYER
+		_debris_belt_body.collision_mask = 0
+		_debris_belt_body.position = _floor_collision_body.position
+		var col := CollisionShape3D.new()
+		col.shape = (_floor_collision_body.get_child(0) as CollisionShape3D).shape
+		_debris_belt_body.add_child(col)
+		floor_mesh.add_child(_debris_belt_body)
+	_debris_belt_body.constant_linear_velocity = Vector3(0.0, 0.0, -speed)
 
 
 func _setup_floor_rails() -> void:

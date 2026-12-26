@@ -380,6 +380,14 @@ func grip_local(side: String) -> Vector3:
 	return g.origin + g.basis.y.normalized() * GRIP_OFFSET
 
 
+## 握った手の先の向き（ハテナの空間）。握った縄は、この向きへ手から出る。
+func hand_dir_local(side: String) -> Vector3:
+	var hand := bone("DEF-hand." + side)
+	if hand < 0:
+		return Vector3.UP
+	return _global[hand].basis.y.normalized()
+
+
 ## 手の向き（親の空間）。y が指先の向き。
 func hand_basis(side: String) -> Basis:
 	var hand := bone("DEF-hand." + side)
@@ -396,7 +404,8 @@ func shoulder_local(side: String) -> Vector3:
 	return (_global[_parents[upper]] * _rest[upper]).origin
 
 
-## 縄の当たり（親の空間の [a, b, 半径]）：体の玉と帽子。投げて放す瞬間に、輪が頭や帽子をすり抜けないように使う。
+## 縄の当たり（親の空間の [a, b, 半径]）：体の玉と、帽子と、帽子から突き出た「？」の先。回して投げるあいだ、輪が
+## 頭や帽子をすり抜けないように使う。
 func colliders() -> Array:
 	var head := bone("DEF-head")
 	if head < 0:
@@ -405,7 +414,9 @@ func colliders() -> Array:
 	var k := transform.basis.get_scale().x
 	var ball := g * Vector3(0.0, 0.234, 0.0)
 	var crown := g * (HAT_OFFSET + Vector3(0.0, 0.16, 0.0))
-	return [[ball, ball, 0.5 * k], [crown, crown, 0.27 * k]]
+	var hook_low := g * (HAT_OFFSET + Vector3(0.0, 0.3, 0.03))
+	var hook_top := g * (HAT_OFFSET + Vector3(0.0, 0.47, 0.03))
+	return [[ball, ball, 0.5 * k], [crown, crown, 0.27 * k], [hook_low, hook_top, 0.1 * k]]
 
 
 ## 体の玉の真ん中（ハテナの空間）。

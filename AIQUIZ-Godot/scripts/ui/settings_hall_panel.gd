@@ -76,6 +76,7 @@ var _view_btn: Button = null
 var _practice_view := false
 var _haptics_option: OptionButton = null
 var _touch_scale_option: OptionButton = null
+var _version_label: Label = null
 
 
 func _ready() -> void:
@@ -93,6 +94,7 @@ func _ready() -> void:
 	_build_display_card()
 	_build_buttons()
 	_build_hint()
+	_build_version_label()
 	if MobileUi.is_touch_ui():
 		_arrange_touch_columns()
 		MobileMenu.grow_touch_targets(_column, true)
@@ -106,12 +108,16 @@ func _ready() -> void:
 	if ApiStatusAutoload != null:
 		ApiStatusAutoload.check_completed.connect(refresh_api_status)
 	refresh_api_status()
+	get_viewport().size_changed.connect(_place_version_label)
+	MobileMenu.connect_safe_area(_place_version_label)
+	_place_version_label.call_deferred()
 
 
 func _exit_tree() -> void:
 	if ApiStatusAutoload != null and ApiStatusAutoload.check_completed.is_connected(refresh_api_status):
 		ApiStatusAutoload.check_completed.disconnect(refresh_api_status)
 	MobileMenu.disconnect_safe_area(_apply_panel_offsets)
+	MobileMenu.disconnect_safe_area(_place_version_label)
 
 
 ## 左の列の位置。スマホはパンチホールと角丸の内側（SafeArea）へずらし、2 列ぶんの幅にする。
@@ -415,6 +421,37 @@ func _build_hint() -> void:
 	_column.add_child(hint)
 
 
+## いま動いているゲームの版（更新を当てたあとの番号）。画面の右下の端に小さく出す。
+static func version_text() -> String:
+	var version := str(ProjectSettings.get_setting("application/config/version", ""))
+	return "Ver. %s" % version if not version.is_empty() else ""
+
+
+func _build_version_label() -> void:
+	_version_label = Label.new()
+	_version_label.name = "VersionLabel"
+	_version_label.text = version_text()
+	_version_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_version_label.add_theme_font_override("font", FONT_MEDIUM)
+	_version_label.add_theme_font_size_override("font_size", MobileUi.font(13))
+	_version_label.add_theme_color_override("font_color", MUTED)
+	_version_label.add_theme_color_override("font_outline_color", Color(0.02, 0.03, 0.06, 0.85))
+	_version_label.add_theme_constant_override("outline_size", 4)
+	# 左の列（_column）の外：入場・退場の横すべりには乗せず、画面の右下に置く。
+	add_child(_version_label)
+
+
+## 版の表示を、画面の右下の端（スマホはパンチホールと角丸の内側）に置く。
+func _place_version_label() -> void:
+	if _version_label == null or not is_inside_tree():
+		return
+	var label_size := _version_label.get_combined_minimum_size()
+	_version_label.size = label_size
+	var corner := get_viewport_rect().size - Vector2(
+		16.0 + MobileMenu.safe_inset(&"right"), 10.0 + MobileMenu.safe_inset(&"bottom"))
+	_version_label.global_position = corner - label_size
+
+
 func _card(node_name: String) -> VBoxContainer:
 	var panel := PanelContainer.new()
 	panel.name = node_name
@@ -660,6 +697,10 @@ func play_entrance() -> void:
 	var items := _visible_items()
 	for item in items:
 		item.modulate.a = 0.0
+	if _version_label != null:
+		_version_label.modulate.a = 0.0
+		_place_version_label()
+		create_tween().tween_property(_version_label, "modulate:a", 1.0, FADE_DURATION)
 	modulate.a = 1.0
 	var index := 0
 	var last_tween: Tween = null
@@ -692,6 +733,8 @@ func play_exit(seconds: float = 0.25) -> void:
 	for item in items:
 		tw.tween_property(item, "modulate:a", 0.0, seconds)
 		tw.tween_property(item, "position:x", item.position.x - SLIDE_OFFSET, seconds)
+	if _version_label != null:
+		tw.tween_property(_version_label, "modulate:a", 0.0, seconds)
 	await tw.finished
 
 

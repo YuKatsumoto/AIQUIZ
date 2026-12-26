@@ -13,6 +13,7 @@ const FONT: Font = preload("res://resources/fonts/NotoSansJP-Bold.otf")
 const Motion = preload("res://scripts/world/result_finale/result_finale_motion.gd")
 const MobileUi = preload("res://scripts/core/mobile_ui.gd")
 const TouchHud = preload("res://scripts/ui/touch_hud/touch_hud.gd")
+const FinaleSafety = preload("res://scripts/core/finale_safety.gd")
 const CANVAS := Vector2(1280, 720)
 const FPS := 60.0
 const FX_FPS := 30.0
@@ -259,6 +260,26 @@ func setup(state: QuizGameState, retry_action: Callable, history_action: Callabl
 	_canvas.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	add_child(_canvas)
 	visible = false
+
+
+## 試合開始の覆いの下で、光の輪の描き方（加算合成の 2D）を一度描くための層を作る。
+## 加算合成の 2D は、結果発表で得点が決まったときの光の輪が初めてで、描いておかないと、その瞬間に
+## 描画の部品を作って、新しい PC ではそこで止まる。呼んだ側が木に足して、描いたあと捨てる。
+static func make_render_prewarm_layer() -> CanvasLayer:
+	var path := "res://assets/result_finale/fx/lock_ring/lock_ring_07.png"
+	if not ResourceLoader.exists(path):
+		return null
+	var layer := CanvasLayer.new()
+	layer.name = "ResultFxPrewarm"
+	var sprite := FxSprite.new()
+	var frames: Array[Texture2D] = [load(path) as Texture2D]
+	sprite.frames = frames
+	sprite.draw_scale = 0.05
+	sprite.tint = Color(1.0, 1.0, 1.0, 0.05)
+	sprite.position = Vector2(16.0, 16.0)
+	layer.add_child(sprite)
+	sprite.show_frame(0)
+	return layer
 
 
 func _load_frames(folder: String, count: int) -> Array[Texture2D]:
@@ -688,12 +709,14 @@ func _update_fx(time: float) -> void:
 			ring.position = local * total_layer.pivot_offset
 			ring.scale = Vector2.ONE * local.get_scale().x
 		ring.show_frame(int(floor((time - lock) * FX_FPS)) if time >= lock else -1)
+	# 結果発表の安全レベル 2（FinaleSafety）：判定の光（広がる光と、画面全体の白い光）を出さない。
+	var verdict_light := FinaleSafety.allowed("flash")
 	if _burst != null:
 		_burst.position = _burst_centre
-		_burst.show_frame(int(floor((time - Motion.VERDICT) * FX_FPS)) if time >= Motion.VERDICT else -1)
+		_burst.show_frame(int(floor((time - Motion.VERDICT) * FX_FPS)) if time >= Motion.VERDICT and verdict_light else -1)
 	if _flash != null:
 		var u := time - Motion.VERDICT
-		_flash.color.a = 0.0 if u < 0.0 else 0.42 * (1.0 - smoothstep(0.0, 0.28, u))
+		_flash.color.a = 0.0 if u < 0.0 or not verdict_light else 0.42 * (1.0 - smoothstep(0.0, 0.28, u))
 
 
 func get_debug_snapshot() -> Dictionary:

@@ -24,6 +24,10 @@ var current_question_index: int = 0
 const USER_SETTINGS_PATH := "user://settings.json"
 const EnvFile := preload("res://scripts/core/env_file.gd")
 const PipelineWatchScript := preload("res://scripts/core/pipeline_watch.gd")
+const CrashSentinelScript := preload("res://scripts/autoload/crash_sentinel.gd")
+const FinaleSafetyScript := preload("res://scripts/core/finale_safety.gd")
+const FinaleSelftestScript := preload("res://scripts/core/finale_selftest.gd")
+const PerformanceGovernorScript := preload("res://scripts/autoload/performance_governor.gd")
 ## 5: ハート（HP）・4択のボス壁・回転のこぎり・スコアタワーに合わせ、操作キーを3Dで示す版。
 ## 6: 前後左右の移動を1ステップに、ジャンプを独立、エモートは3つすべて、
 ##    2Pはゴール後にスコアタワーの勝敗判定まで進み、得点の計算方法を説明する版。
@@ -44,8 +48,11 @@ var tutorial_local_2p_completed: bool = false
 var tutorial_solo_completed_version: int = 0
 var tutorial_local_2p_completed_version: int = 0
 
-## 画質の既定は PC が「高」、スマホが「バランス」（default_graphics_quality()）。
+## 画質の既定は、外付け GPU の PC が「高」、内蔵 GPU の PC とスマホが「バランス」（default_graphics_quality()）。
 var graphics_quality: String = GraphicsQuality.HIGH
+## プレイヤーが設定画面で画質を選んだか。選ぶまでは、GPU が間に合わない PC の画質を自動で下げる
+## （scripts/autoload/performance_governor.gd）。選んだあとは、その画質を変えない。
+var graphics_quality_chosen: bool = false
 ## 設定画面の「FPS上限」で選べる値（Engine.max_fps）。0 は制限なし（垂直同期だけが上限）。
 const MAX_FPS_CHOICES: Array[int] = [30, 60, 120, 144, 240, 0]
 ## モバイル（GraphicsQuality.is_mobile_target()）で選べる値。パネルは最大 120Hz なので 144/240 は意味がなく、
@@ -86,16 +93,52 @@ func _ready() -> void:
 	# メニュー LED の戦績とハイライトのリプレイは起動のたびにリセットする。
 	MatchHistory.clear()
 	HighlightStore.clear()
+	# 結果発表の自己診断（起動の引数 --finale_selftest=<名前>。scripts/core/finale_selftest.gd）。
+	# プレイヤーの設定を書き換えないよう、設定を読む前に保存先を別のファイルへ向ける。
+	var selftest: String = FinaleSelftestScript.label()
+	if not selftest.is_empty():
+		FinaleSelftestScript.prepare_settings(self)
 	_load_user_settings()
+	_start_crash_sentinel()
 	GraphicsQuality.apply_rendering_server(graphics_quality)
 	Engine.max_fps = effective_max_fps()
 	_fit_window_to_screen()
 	_load_env()
+	if not selftest.is_empty():
+		FinaleSelftestScript.block_network()
+		var runner: Node = FinaleSelftestScript.new()
+		runner.name = "FinaleSelftest"
+		add_child(runner)
 	# 固まり記録（user://logs/hitches.log）。画面のない実行（テスト）では書かない。
 	if DisplayServer.get_name() != "headless":
 		var recorder: Node = preload("res://scripts/autoload/hitch_recorder.gd").new()
 		recorder.name = "HitchRecorder"
 		add_child(recorder)
+	# 重すぎる画質の見張り（PC だけ）。GPU が間に合わない PC の画質を一段ずつ下げる。
+	if PerformanceGovernorScript.is_supported():
+		var governor: Node = PerformanceGovernorScript.new()
+		governor.name = "PerformanceGovernor"
+		add_child(governor)
+
+
+## 異常終了の見張り（scripts/autoload/crash_sentinel.gd）。前回の起動が重い場面で落ちていたら、
+## 画質を一段下げて保存してから始める。画質を描画に渡す前に呼ぶ。
+## 結果発表の安全レベル（scripts/core/finale_safety.gd）もここで決める：前回の終わり方と、
+## 固まり記録に残っている「結果発表で固まって落ちた」回を見る。画質の設定とは別に効く。
+func _start_crash_sentinel() -> void:
+	if not CrashSentinelScript.is_supported() or not FinaleSelftestScript.label().is_empty():
+		# エディターの実行・テスト・スマホ・自己診断：記録は見ない（確かめるときの指定だけ効く）。
+		FinaleSafetyScript.start({}, {}, false)
+		return
+	var sentinel: Node = CrashSentinelScript.new()
+	sentinel.name = "CrashSentinel"
+	var quality: String = sentinel.open_session(graphics_quality)
+	if quality != graphics_quality:
+		graphics_quality = quality
+		_save_user_settings()
+	FinaleSafetyScript.start(sentinel.verdict, sentinel.previous_state)
+	sentinel.note_finale_level(FinaleSafetyScript.level)
+	add_child(sentinel)
 
 
 ## 試合の準備で持ち続けた材質・光の柱の見本などを、描画の仕組みが止まる前に放す（終了時のリーク報告を出さない）。
@@ -108,11 +151,54 @@ func _exit_tree() -> void:
 func _notification(what: int) -> void:
 	if what == NOTIFICATION_WM_CLOSE_REQUEST or what == NOTIFICATION_APPLICATION_PAUSED:
 		PlayerSkinStore.flush()
+	if what == NOTIFICATION_WM_CLOSE_REQUEST:
+		_begin_fast_close()
 
 
-## 設定ファイルに画質が無いとき（はじめての起動）の画質。PC は「高」、スマホは発熱と電池のため「バランス」。
+## ウィンドウを閉じてから、ゲームのプロセスが消えるまでの上限（秒）。ふつうの PC の後片付けは 1 秒ほどで終わる。
+var close_deadline_sec := 4.0
+## 閉じたあとの後片付けを見張るスレッド（_begin_fast_close）。
+static var _close_watchdog: Thread = null
+
+
+## 「閉じたらすぐ消える」ための仕組みを使うか：PC のウィンドウで動いているときだけ。
+static func fast_close_supported() -> bool:
+	return not GraphicsQuality.is_mobile_target() and not OS.has_feature("web") \
+		and DisplayServer.get_name() != "headless"
+
+
+## ウィンドウを閉じたとき（× ボタン・Alt+F4）に呼ぶ。閉じる操作にすぐ応えるために、
+##   1. 後片付けを待たずに、まずウィンドウを画面から消す（最小化）。
+##   2. 後片付け（読み込んだ数 GB のデータの解放、通信のスレッドの終了待ち）が close_deadline_sec を
+##      過ぎても終わらなければ、見張りのスレッドがプロセスを止める。
+## 保存（設定・見た目・履歴・記録）と「ふつうに終了した」の印は、同じ知らせ（NOTIFICATION_WM_CLOSE_REQUEST）で
+## 各ノードが先に済ませているので、途中で止めても失わない。ふつうの PC では後片付けが先に終わり、
+## 見張りは何もしない。ゲームの中からの終了（更新のあとの再起動など）では使わない。
+func _begin_fast_close() -> void:
+	if _close_watchdog != null or not fast_close_supported() or not get_tree().auto_accept_quit:
+		return
+	# メインのウィンドウは隠せない（エンジンの決まり）ので、最小化して画面から消す。
+	DisplayServer.window_set_mode(DisplayServer.WINDOW_MODE_MINIMIZED)
+	_close_watchdog = Thread.new()
+	_close_watchdog.start(_kill_after.bind(OS.get_process_id(), int(close_deadline_sec * 1000.0)))
+
+
+static func _kill_after(pid: int, msec: int) -> void:
+	OS.delay_msec(msec)
+	OS.kill(pid)
+
+
+## 設定ファイルに画質が無いとき（はじめての起動）の画質。スマホは発熱と電池のため「バランス」。
+## PC は GPU の種類で決める（GraphicsQuality.desktop_default）。Vulkan / Direct3D 12 を使えず互換の描画に
+## 落ちた PC（古い GPU）も「バランス」。画面のない実行（テスト）は GPU が無いので、これまでどおり「高」。
 static func default_graphics_quality() -> String:
-	return GraphicsQuality.BALANCED if GraphicsQuality.is_mobile_target() else GraphicsQuality.HIGH
+	if GraphicsQuality.is_mobile_target():
+		return GraphicsQuality.BALANCED
+	if DisplayServer.get_name() == "headless":
+		return GraphicsQuality.HIGH
+	if RenderingServer.get_rendering_device() == null:
+		return GraphicsQuality.BALANCED
+	return GraphicsQuality.desktop_default(RenderingServer.get_video_adapter_type())
 
 
 ## 起動時のウィンドウの大きさの候補（16:9、大きい順）。1920x1080 は project.godot の
@@ -259,11 +345,17 @@ func reset_tutorial_prompt() -> void:
 	_save_user_settings()
 
 
-func set_graphics_quality(value: String) -> void:
+## by_player は、プレイヤーが設定画面で選んだか（既定）。自動で下げるとき（PerformanceGovernor）は false を渡す。
+func set_graphics_quality(value: String, by_player: bool = true) -> void:
 	var normalized: String = GraphicsQuality.normalize(value)
 	if graphics_quality == normalized:
+		if by_player and not graphics_quality_chosen:
+			graphics_quality_chosen = true
+			_save_user_settings()
 		return
 	graphics_quality = normalized
+	if by_player:
+		graphics_quality_chosen = true
 	_save_user_settings()
 	GraphicsQuality.apply_rendering_server(graphics_quality)
 	graphics_quality_changed.emit(graphics_quality)
@@ -428,6 +520,7 @@ func _load_user_settings() -> void:
 	tutorial_completed = tutorial_solo_completed and tutorial_local_2p_completed
 	tutorial_dismissed = tutorial_prompt_seen_version >= CURRENT_TUTORIAL_VERSION
 	graphics_quality = GraphicsQuality.normalize(str(_user_settings.get("graphics_quality", default_graphics_quality())))
+	graphics_quality_chosen = bool(_user_settings.get("graphics_quality_chosen", false))
 	max_fps_chosen = bool(_user_settings.get("max_fps_chosen", false))
 	max_fps = DEFAULT_MAX_FPS
 	if max_fps_chosen:
@@ -456,6 +549,7 @@ func _save_user_settings() -> void:
 	_user_settings["tutorial_solo_completed_version"] = tutorial_solo_completed_version
 	_user_settings["tutorial_local_2p_completed_version"] = tutorial_local_2p_completed_version
 	_user_settings["graphics_quality"] = graphics_quality
+	_user_settings["graphics_quality_chosen"] = graphics_quality_chosen
 	_user_settings["max_fps"] = max_fps
 	_user_settings["max_fps_chosen"] = max_fps_chosen
 	_user_settings["sudden_death_enabled"] = sudden_death_enabled

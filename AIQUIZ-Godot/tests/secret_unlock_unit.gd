@@ -9,6 +9,8 @@ var _signalled: Array[StringName] = []
 
 
 func _ready() -> void:
+	# ママチャリは廃止中（RideData.retired）。このテストのあいだだけ戻して、作ったものが動くことを確かめる。
+	RideData.retired = []
 	var saved_unlock_path := UnlockStore.path
 	var saved_skin_path := PlayerSkinStore.path
 	UnlockStore.path = "user://unlocks_unit_test.json"

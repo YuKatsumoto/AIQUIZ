@@ -385,7 +385,13 @@ func slow_sample(now: int, state: String, walls_now: int, wall_idx: int, qlist: 
 		if aw is Array:
 			active = (aw as Array).size()
 	var audio := get_tree().root.get_node_or_null("AudioManager")
+	var scene := get_tree().current_scene
+	var menu_viewport := scene.get("live_viewport") as Viewport if scene != null else null
 	return {
+		"quality": String(GameManager.graphics_quality),
+		"scale_3d": Util.r2(get_tree().root.scaling_3d_scale),
+		"adaptive": GraphicsQuality.adaptive_report(get_tree().root),
+		"menu_adaptive": GraphicsQuality.adaptive_report(menu_viewport),
 		"t": Util.r3(float(now - _origin_us) / 1e6),
 		"play_t": Util.r3(float(now - play_origin_us) / 1e6) if play_origin_us > 0 else -1.0,
 		"phase": PHASE_NAMES[phase] if phase < PHASE_NAMES.size() else str(phase),

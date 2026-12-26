@@ -267,6 +267,12 @@ func update_effects(delta: float, trail_emitting: bool) -> void:
 	_update_spawned(delta)
 
 
+## 試合開始の覆いの下で、魂の尾を一度描く（PlayerController.begin_duo_render_prewarm）。
+func show_trail_for_prewarm(from: Vector3, to: Vector3) -> void:
+	if _trail != null:
+		_trail.show_for_prewarm(from, to, _world_scale / 0.6)
+
+
 ## 乗り手の白い光（目覚め・着座・柱）。
 func flash_rider(strength: float) -> void:
 	_flash = maxf(_flash, clampf(strength, 0.0, 1.0))

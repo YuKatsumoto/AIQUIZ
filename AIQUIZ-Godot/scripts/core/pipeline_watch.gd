@@ -63,6 +63,9 @@ static func keep_materials(root: Node) -> int:
 			_keep(particles.process_material)
 			for pass_index: int in range(particles.draw_passes):
 				_keep_mesh(particles.get_draw_pass_mesh(pass_index))
+	# 2D の材質（加算合成の CanvasItemMaterial など）も、同じ設定の材質がすべて捨てられると描き方ごと消える。
+	for node: Node in root.find_children("*", "CanvasItem", true, false):
+		_keep((node as CanvasItem).material)
 	return _kept.size() - before
 
 
@@ -94,7 +97,7 @@ static func _keep_mesh(mesh: Mesh) -> void:
 
 static func _keep(material: Material) -> void:
 	# 材質の中身ごとではなく、描き方（シェーダー）を残すのが目的。コードで作る種類だけでよい。
-	if material is BaseMaterial3D or material is ParticleProcessMaterial:
+	if material is BaseMaterial3D or material is ParticleProcessMaterial or material is CanvasItemMaterial:
 		_kept[material.get_instance_id()] = material
 
 

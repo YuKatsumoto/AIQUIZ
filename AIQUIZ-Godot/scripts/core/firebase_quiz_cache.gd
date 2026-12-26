@@ -31,8 +31,16 @@ const CHANGES_VERSION: int = 2
 ## 差分が無くても、起点がこれだけ進んだら保存し直す（次回の差分を小さく保つ）
 const RESAVE_AFTER_MS: int = 6 * 3600 * 1000
 ## 試合中は同期・送信を始めず、この間隔で試合の終わりを待つ。取り込み（解析・保存・
-## 出題プールの差し替え）は数百 ms 止まるので、試合の外でまとめて行う。
+## 出題プールの差し替え）は数百 ms 止まるので、試合の舞台の外（タイトル画面など）でまとめて行う。
+## 試合が終わった瞬間に始めると、結果発表の演出の最中に止まる（はじめて起動した PC は全件を取り込むので長い）。
 const MATCH_WAIT_SECONDS: float = 1.0
+## 保存を書き直すとき、1 フレームに使ってよい時間。全件（約 12 MB）を一度に文字にすると数百 ms 止まる。
+const SAVE_SLICE_USEC: int = 3000
+
+## 保存先。テストは差し替える（プレイヤーのファイルに触らない）。
+var cache_path: String = CACHE_PATH
+var cache_temp_path: String = CACHE_TEMP_PATH
+var cache_backup_path: String = CACHE_BACKUP_PATH
 
 var _cache_items: Array[Dictionary] = []
 var _cache_revision: int = 0
@@ -113,41 +121,39 @@ func queue_evaluation(quiz: QuizItem, good: bool, subject: String, grade: int,
 func sync_now() -> void:
 	if _syncing or ApiStatusAutoload.get_proxy_url().is_empty():
 		return
+	# 取り込みが終わるまで（保存は数フレームに分けて書く）、次の同期を始めない
 	_syncing = true
-	# 試合中に頼まれた同期は、試合が終わってから取りに行く
-	await _wait_for_match_end()
+	await _sync()
+	_syncing = false
+
+
+func _sync() -> void:
+	# 試合中・結果発表中に頼まれた同期は、試合の舞台を出てから取りに行く
+	await _wait_for_quiet_moment()
 	# 手元に保存があり、前回同期した時刻を覚えていれば、その後の差分だけを取る
 	if _sync_since_ms > 0 and not _cache_items.is_empty():
 		var changes: Dictionary = await _download_changes(_sync_since_ms)
 		if changes.get("ok", false):
 			# 取りに行く間に試合が始まったら、取り込みは試合のあとにする
-			await _wait_for_match_end()
-			_syncing = false
-			_apply_changes(changes)
+			await _wait_for_quiet_moment()
+			await _apply_changes(changes)
 			return
 		if int(changes.get("code", 0)) != 404:
-			_syncing = false
 			_schedule_retry()
 			return
 		# /changes が無い古いプロキシ: 全件で取り直す
 	var snapshot: Dictionary = await _download_snapshot()
-	if snapshot.get("ok", false):
-		await _wait_for_match_end()
-	_syncing = false
 	if not snapshot.get("ok", false):
 		_schedule_retry()
 		return
+	await _wait_for_quiet_moment()
 
+	# 検査と複製は、ページを受け取ったとき（_download_snapshot）に済んでいる
 	var items: Array[Dictionary] = []
-	for raw: Variant in snapshot.get("items", []):
-		if raw is Dictionary and _is_valid_cache_item(raw):
-			var item: Dictionary = (raw as Dictionary).duplicate(true)
-			item["src"] = "OFFLINE_FIREBASE"
-			items.append(item)
-
+	items.assign(snapshot.get("items", []))
 	var revision := int(snapshot.get("revision", 0))
 	var sync_since := int(snapshot.get("sync_since", 0))
-	if not _replace_cache_atomically(items, revision, sync_since):
+	if not await _save_cache(items, revision, sync_since):
 		push_warning("[FirebaseQuizCache] Snapshot was valid but could not be persisted")
 		_schedule_retry()
 		return
@@ -236,7 +242,7 @@ func _download_changes(since: int) -> Dictionary:
 		if not response.get("ok", false):
 			return {"ok": false, "code": int(response.get("code", 0))}
 		# 受け取る間に試合が始まったら、ページの検査（と次のページ）は試合のあとにする
-		await _wait_for_match_end()
+		await _wait_for_quiet_moment()
 		var data: Dictionary = response.get("data")
 		if int(data.get("version", 0)) != CHANGES_VERSION:
 			return {"ok": false, "code": 0}
@@ -287,7 +293,7 @@ func _apply_changes(changes: Dictionary) -> void:
 	var merged: Array[Dictionary] = []
 	for item: Variant in by_key.values():
 		merged.append(item)
-	if not _replace_cache_atomically(merged, _cache_revision, sync_since):
+	if not await _save_cache(merged, _cache_revision, sync_since):
 		push_warning("[FirebaseQuizCache] Delta sync could not be persisted")
 		_schedule_retry()
 		return
@@ -324,7 +330,7 @@ func _download_snapshot() -> Dictionary:
 			if not response.get("ok", false):
 				return {"ok": false}
 			# 受け取る間に試合が始まったら、ページの検査（と次のページ）は試合のあとにする
-			await _wait_for_match_end()
+			await _wait_for_quiet_moment()
 			var data: Variant = response.get("data")
 			if not data is Dictionary or int(data.get("version", 0)) != CACHE_VERSION:
 				return {"ok": false}
@@ -346,7 +352,9 @@ func _download_snapshot() -> Dictionary:
 				if not raw is Dictionary or not _is_valid_cache_item(raw):
 					skipped += 1
 					continue
-				collected.append((raw as Dictionary).duplicate(true))
+				var item: Dictionary = (raw as Dictionary).duplicate(true)
+				item["src"] = "OFFLINE_FIREBASE"
+				collected.append(item)
 			cursor = str(data.get("next_cursor", ""))
 			if cursor.is_empty():
 				if skipped > 0:
@@ -467,9 +475,9 @@ func _sha256_hex(text: String) -> String:
 
 
 func _load_cache() -> void:
-	var data := _read_json_dictionary(CACHE_PATH)
+	var data := _read_json_dictionary(cache_path)
 	if data.is_empty():
-		data = _read_json_dictionary(CACHE_BACKUP_PATH)
+		data = _read_json_dictionary(cache_backup_path)
 	if data.is_empty() or int(data.get("version", 0)) != CACHE_VERSION:
 		return
 	var raw_items: Variant = data.get("items", [])
@@ -513,16 +521,29 @@ func _save_outbox() -> void:
 		push_warning("[FirebaseQuizCache] Could not persist upload outbox")
 
 
-func _replace_cache_atomically(items: Array[Dictionary], revision: int, sync_since: int = 0) -> bool:
-	return _write_json_atomically(
-		CACHE_PATH, CACHE_TEMP_PATH, CACHE_BACKUP_PATH,
-		{
-			"version": CACHE_VERSION,
-			"revision": revision,
-			"sync_since": sync_since,
-			"items": items,
-		}
-	)
+## 手元の保存（全件）を書き直す。問題を 1 件ずつ文字にして、1 フレームに SAVE_SLICE_USEC だけ書く。
+## 書いている途中で試合が始まったら、試合の舞台を出るまで待ってから続ける。items は書き終わるまで変えないこと。
+func _save_cache(items: Array[Dictionary], revision: int, sync_since: int = 0) -> bool:
+	var file := FileAccess.open(cache_temp_path, FileAccess.WRITE)
+	if file == null:
+		return false
+	var ok := file.store_string("{\"version\":%d,\"revision\":%d,\"sync_since\":%d,\"items\":[" % [
+		CACHE_VERSION, revision, sync_since])
+	var slice_started := Time.get_ticks_usec()
+	for index: int in range(items.size()):
+		ok = file.store_string(("," if index > 0 else "") + JSON.stringify(items[index])) and ok
+		if is_inside_tree() and Time.get_ticks_usec() - slice_started > SAVE_SLICE_USEC:
+			await get_tree().process_frame
+			await _wait_for_quiet_moment()
+			slice_started = Time.get_ticks_usec()
+	ok = file.store_string("]}") and ok
+	file.flush()
+	ok = ok and file.get_error() == OK
+	file.close()
+	if not ok:
+		DirAccess.remove_absolute(ProjectSettings.globalize_path(cache_temp_path))
+		return false
+	return _commit_temp_file(cache_path, cache_temp_path, cache_backup_path)
 
 
 func _write_json_atomically(target_path: String, temp_path: String,
@@ -539,7 +560,11 @@ func _write_json_atomically(target_path: String, temp_path: String,
 	if bytes.is_empty() or written != bytes.size():
 		DirAccess.remove_absolute(ProjectSettings.globalize_path(temp_path))
 		return false
+	return _commit_temp_file(target_path, temp_path, backup_path)
 
+
+## 書き終えた一時ファイルを、本物のファイルと置き換える（置き換えに失敗したら、前のファイルを戻す）。
+func _commit_temp_file(target_path: String, temp_path: String, backup_path: String) -> bool:
 	var target := ProjectSettings.globalize_path(target_path)
 	var temp := ProjectSettings.globalize_path(temp_path)
 	var backup := ProjectSettings.globalize_path(backup_path)
@@ -574,6 +599,21 @@ func _read_json_dictionary(path: String) -> Dictionary:
 func _wait_for_match_end() -> void:
 	while is_inside_tree() and BufferedQuizProvider.is_match_in_progress():
 		await get_tree().create_timer(MATCH_WAIT_SECONDS).timeout
+
+
+## 取り込み（ページの検査・保存・出題プールの差し替え）をしてよいときまで待つ。
+func _wait_for_quiet_moment() -> void:
+	while is_inside_tree() and not is_quiet_moment():
+		await get_tree().create_timer(MATCH_WAIT_SECONDS).timeout
+
+
+## 止まっても目立たないときか：試合の舞台（GameWorld）の外にいて、場面の切り替えも終わっている。
+## 試合が終わったあとの結果発表・結果画面も舞台の中なので、ここでは false。
+func is_quiet_moment() -> bool:
+	if BufferedQuizProvider.is_match_in_progress() or SceneTransition.is_transitioning():
+		return false
+	var scene := get_tree().current_scene
+	return scene == null or scene.name != &"GameWorld"
 
 
 func _schedule_retry() -> void:

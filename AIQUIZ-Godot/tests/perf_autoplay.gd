@@ -22,12 +22,26 @@ var wrong_every := 0
 var wrong_targets := 0
 ## >= 0: from this wall on, run off the side of the floor into the sea (the shark attack).
 var ocean_at := -1
+## 2 人目も正しいドアへ動かす（矢印キー。←で player2_x が増え、→で減る）。2 人が同じドアに入れるよう、
+## ドアの中心から SIDE_OFFSET だけ左右に分かれて立つ。p2_wrong_wall の壁だけ、2 人目はわざと違うドアへ行く
+## （HP が減って、2 人ともゴールしたうえで 1 人目が勝つ）。
+var p2_enabled := false
+var p2_wrong_wall := -1
+const SIDE_OFFSET := 0.6
+## 2 人目が脱落して幽霊のサメに乗ったあと、突進（右 Ctrl を長押しして離す）をくり返す。
+## 人が遊ぶと必ず出る演出（溜め・突進・当たり・戻りのポータル）を、計測でも出すため。
+var p2_ghost_charge := false
+var ghost_charges := 0
+const GHOST_CHARGE_PERIOD := 3.2
+const GHOST_CHARGE_HOLD := 1.3
+var _ghost_charge_clock := 0.0
+var _right_ctrl := false
 var steering_frames := 0
 var targets_set := 0
 var resends := 0
 
-var _down := {KEY_A: false, KEY_D: false, KEY_W: false}
-var _mismatch := {KEY_A: 0, KEY_D: 0, KEY_W: 0}
+var _down := {KEY_A: false, KEY_D: false, KEY_W: false, KEY_LEFT: false, KEY_RIGHT: false, KEY_UP: false}
+var _mismatch := {KEY_A: 0, KEY_D: 0, KEY_W: 0, KEY_LEFT: 0, KEY_RIGHT: 0, KEY_UP: 0}
 var _last_target_wall := -1
 var _last_wrong_wall := -1
 
@@ -45,7 +59,8 @@ func set_enabled(value: bool) -> void:
 func release_all() -> void:
 	for key: int in _down.keys():
 		_send(key, false)
-	_down = {KEY_A: false, KEY_D: false, KEY_W: false}
+		_down[key] = false
+	_ghost_charge(0.0, false)
 
 
 func _send(key: int, pressed: bool) -> void:
@@ -84,44 +99,76 @@ func _process(_delta: float) -> void:
 	if not enabled:
 		return
 	var gs: QuizGameState = QuizManager.game_state
-	if gs == null or get_tree().paused or gs.game_state not in [Constants.STATE_PLAYING, Constants.STATE_COUNTDOWN, Constants.STATE_CORRECT]:
-		_set_key(KEY_A, false)
-		_set_key(KEY_D, false)
-		_set_key(KEY_W, false)
+	var playing := gs != null and not get_tree().paused and gs.game_state == Constants.STATE_PLAYING and gs.current_quiz != null
+	_steer(gs, 1, playing and gs.p1_alive)
+	if p2_enabled:
+		_steer(gs, 2, playing and gs.num_players == 2 and gs.p2_alive)
+	if p2_ghost_charge:
+		_ghost_charge(_delta, playing and gs.num_players == 2 and gs.p1_alive and not gs.p2_alive)
+
+
+func _ghost_charge(delta: float, active: bool) -> void:
+	var hold := false
+	if active:
+		_ghost_charge_clock += delta
+		var t := fmod(_ghost_charge_clock, GHOST_CHARGE_PERIOD)
+		hold = t >= GHOST_CHARGE_PERIOD - GHOST_CHARGE_HOLD
+	else:
+		_ghost_charge_clock = 0.0
+	if hold == _right_ctrl:
 		return
-	var quiz := gs.current_quiz
-	if quiz == null or not gs.p1_alive or gs.game_state != Constants.STATE_PLAYING:
-		_set_key(KEY_A, false)
-		_set_key(KEY_D, false)
-		_set_key(KEY_W, false)
-		return
-	var t := gs.tuning
-	var previous_wall_z := t.wall_start_z + float(gs.current_wall_index - 1) * t.wall_spacing
-	var cleared := gs.current_wall_index == 0 or gs.player_z > previous_wall_z + CLEAR_MARGIN
+	_right_ctrl = hold
+	if hold:
+		ghost_charges += 1
+	# GameWorld は「右の」Ctrl だけを 2 人目のジャンプ（幽霊の突進）として読む。
+	var event := InputEventKey.new()
+	event.keycode = KEY_CTRL
+	event.physical_keycode = KEY_CTRL
+	event.location = KEY_LOCATION_RIGHT
+	event.pressed = hold
+	Input.parse_input_event(event)
+
+
+## player 1 は A / D / W、player 2 は ← / → / ↑。active でなければキーを離す。
+func _steer(gs: QuizGameState, player: int, active: bool) -> void:
+	var keys: Array = [KEY_A, KEY_D, KEY_W] if player == 1 else [KEY_LEFT, KEY_RIGHT, KEY_UP]
 	var want := 0
-	if cleared:
-		if _last_target_wall != gs.current_wall_index:
-			_last_target_wall = gs.current_wall_index
-			targets_set += 1
-		var target := quiz.a
-		if wrong_every > 0 and gs.current_wall_index % wrong_every == wrong_every - 1:
-			target = (quiz.a + 1) % maxi(gs.num_choices, 2)
-			if _last_wrong_wall != gs.current_wall_index:
-				_last_wrong_wall = gs.current_wall_index
-				wrong_targets += 1
-		var err := door_x(gs, target) - gs.player_x
-		if ocean_at >= 0 and gs.current_wall_index >= ocean_at:
-			err = 100.0
-		if err > DEADBAND:
-			want = 1
-		elif err < -DEADBAND:
-			want = -1
-	if want != 0:
+	if active:
+		var t := gs.tuning
+		var previous_wall_z := t.wall_start_z + float(gs.current_wall_index - 1) * t.wall_spacing
+		var z := gs.player_z if player == 1 else gs.player2_z
+		var x := gs.player_x if player == 1 else gs.player2_x
+		var cleared := gs.current_wall_index == 0 or z > previous_wall_z + CLEAR_MARGIN
+		if cleared:
+			var target := gs.current_quiz.a
+			if player == 1:
+				if _last_target_wall != gs.current_wall_index:
+					_last_target_wall = gs.current_wall_index
+					targets_set += 1
+				if wrong_every > 0 and gs.current_wall_index % wrong_every == wrong_every - 1:
+					target = (target + 1) % maxi(gs.num_choices, 2)
+					if _last_wrong_wall != gs.current_wall_index:
+						_last_wrong_wall = gs.current_wall_index
+						wrong_targets += 1
+			elif p2_wrong_wall >= 0 and gs.current_wall_index == p2_wrong_wall:
+				target = (target + 1) % maxi(gs.num_choices, 2)
+			var side := 0.0
+			if p2_enabled and gs.num_players == 2:
+				side = SIDE_OFFSET if player == 1 else -SIDE_OFFSET
+			var err := door_x(gs, target) + side - x
+			if player == 1 and ocean_at >= 0 and gs.current_wall_index >= ocean_at:
+				err = 100.0
+			if err > DEADBAND:
+				want = 1
+			elif err < -DEADBAND:
+				want = -1
+	if player == 1 and want != 0:
 		steering_frames += 1
-	_set_key(KEY_A, want == 1)
-	_set_key(KEY_D, want == -1)
-	_set_key(KEY_W, rush and want == 0)
+	_set_key(int(keys[0]), want == 1)
+	_set_key(int(keys[1]), want == -1)
+	_set_key(int(keys[2]), active and rush and want == 0)
 
 
 func report() -> Dictionary:
-	return {"rush": rush, "wrong_every": wrong_every, "wrong_targets": wrong_targets, "steering_frames": steering_frames, "targets_set": targets_set, "key_resends": resends}
+	return {"rush": rush, "wrong_every": wrong_every, "wrong_targets": wrong_targets, "steering_frames": steering_frames, "targets_set": targets_set, "key_resends": resends,
+		"ghost_charges": ghost_charges}

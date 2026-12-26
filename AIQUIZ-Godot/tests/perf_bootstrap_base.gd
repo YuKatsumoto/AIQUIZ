@@ -68,6 +68,8 @@ func _prepare_settings(gm: Node) -> void:
 	var fps := Util.arg_int(_args, "max_fps", player_fps)
 	var harness := player.duplicate(true)
 	harness["graphics_quality"] = quality
+	# 計測は、画質を自動で下げられる状態（プレイヤーがまだ選んでいない）で始める。--quality_chosen=1 で固定する。
+	harness["graphics_quality_chosen"] = String(_args.get("quality_chosen", "0")) == "1"
 	harness["max_fps"] = fps
 	harness["max_fps_chosen"] = true
 	var consts: Dictionary = (gm.get_script() as Script).get_script_constant_map() if gm.get_script() != null else {}

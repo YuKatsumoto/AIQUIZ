@@ -1,7 +1,9 @@
 extends Node3D
 
+const DoorDebrisPiece := preload("res://scripts/world/door_debris_piece.gd")
 const GhostSharkRideControllerScript = preload("res://scripts/world/ghost_shark_ride_controller.gd")
 const PipelineWatch = preload("res://scripts/core/pipeline_watch.gd")
+const FinaleSafety = preload("res://scripts/core/finale_safety.gd")
 const ResultCeremonyDirectorScript = preload("res://scripts/world/result_ceremony_director.gd")
 const TutorialPresentationDirectorScript = preload("res://scripts/world/tutorial_presentation_director.gd")
 const DuoTutorialGuidesScript = preload("res://scripts/world/duo_tutorial_guides.gd")
@@ -262,6 +264,23 @@ var _haptic_hit_msec: Array[int] = [-100000, -100000]
 ## 壁の激突から脱落までの間（この間の2回目の HIT は出さない）。
 const HAPTIC_HIT_MERGE_MSEC := 600
 
+## 前のフレームに押されていたジャンプのキー（[P1, P2]）。押した瞬間だけベルを鳴らす。
+var _bell_jump_held: Array[bool] = [false, false]
+
+
+## ジャンプのキーが押された瞬間に、その人のママチャリのベルを鳴らす。乗っていなければ何もしない。
+## オンラインのゲストは自分がスロット 2 なので、自分のキーは 2 人目のベルになる。
+func _ring_ride_bells(jump_p1: bool, jump_p2: bool, guest: bool) -> void:
+	var pc := player_node as PlayerController
+	if pc != null and not _replay_mode:
+		if jump_p1 and not _bell_jump_held[0]:
+			pc.ring_ride_bell(2 if guest else 1)
+		if jump_p2 and not _bell_jump_held[1]:
+			pc.ring_ride_bell(2)
+	_bell_jump_held[0] = jump_p1
+	_bell_jump_held[1] = jump_p2
+
+
 func _is_right_ctrl_pressed() -> bool:
 	return _right_ctrl_down and Input.is_key_pressed(KEY_CTRL)
 
@@ -469,6 +488,10 @@ func _ready() -> void:
 	# ヘリで着いたときから、メニューの曲を止めてスタジアムの観客のざわめきだけにする。
 	AudioManager.set_music_track(AudioManager.MUSIC_TRACK_NONE, 0.8)
 	AudioManager.set_crowd_ambience(AudioManager.CROWD_MURMUR)
+	# 前の試合が重すぎたときに決めた画質は、ステージを組む前のここで当てる（試合の途中では変えない）。
+	var governor: Node = GameManager.get_node_or_null("PerformanceGovernor")
+	if governor != null:
+		governor.call("flush_pending")
 	GraphicsQuality.apply_text_viewport(get_viewport(), GameManager.graphics_quality)
 	# 最高画質の超解像倍率はウィンドウ解像度から決まるため、リサイズに追従する。
 	get_window().size_changed.connect(_on_window_size_changed)
@@ -573,6 +596,10 @@ func _ready() -> void:
 	# 左右のスタンドの客は経営シムのように出入りする（docs/crowd_sim.md）。練習では動かさない（_update_crowd）。
 	stage_config["crowd_sim"] = true
 	stage_env.build(stage_config)
+	var door_debris: Node3D = preload("res://scripts/world/door_debris_course.gd").new()
+	door_debris.name = "DoorDebrisCourse"
+	add_child(door_debris)
+	door_debris.setup(game_state, stage_env)
 	_setup_ocean_shark_signals()
 	_ghost_shark_ride_controller = GhostSharkRideControllerScript.new()
 	_ghost_shark_ride_controller.name = "GhostSharkRideController"
@@ -1557,6 +1584,7 @@ func _reveal_after_transition() -> void:
 ## 1〜2 秒止まっていた。覆いの下で、カメラの前に一時的な観客席と体を置き、体と床に 1 個ずつ卵を当てて描く。
 ## 観客席は大きいので、起動してから 1 回だけ（描き方の部品は、シェーダーが残るあいだ使い回される）。
 static var _goal_stand_prewarmed := false
+static var _goal_stand_prewarm_spectators := 0
 
 func _begin_goal_stand_render_prewarm(camera: Camera3D) -> Dictionary:
 	if _goal_stand_prewarmed or camera == null or not is_instance_valid(camera):
@@ -1569,6 +1597,8 @@ func _begin_goal_stand_render_prewarm(camera: Camera3D) -> Dictionary:
 	stand.name = "GoalStandPrewarm"
 	camera.add_child(stand)
 	stand.position = Vector3(0.0, -10.0, -60.0)
+	# 観客は試合中に少しずつ席に着くので、予熱用の席には役ごとに 1 人ずつ座らせて描く。
+	var spectators_drawn := stand.spawn_render_prewarm_sample(camera)
 	var body_root := Node3D.new()
 	body_root.name = "EggTargetPrewarm"
 	camera.add_child(body_root)
@@ -1581,6 +1611,7 @@ func _begin_goal_stand_render_prewarm(camera: Camera3D) -> Dictionary:
 		stand.eggs.launch(from, camera.global_transform * Vector3(-1.6, -1.5, -6.0), 0.12, null, true)
 		if stand.eggs.contents != null:
 			stand.eggs.contents.begin_render_prewarm(camera)
+	_goal_stand_prewarm_spectators = spectators_drawn
 	return {"stand": stand, "body": body_root}
 
 
@@ -1643,8 +1674,14 @@ func _prepare_world_visuals_under_cover() -> void:
 			_ghost_shark_ride_controller.begin_return_portal_render_prewarm(prewarm_camera)
 		)
 	var result_prewarm_report: Dictionary = {}
+	var result_fx_layer: CanvasLayer = null
 	if _result_ceremony_director != null:
 		result_prewarm_report = _result_ceremony_director.begin_render_prewarm(prewarm_camera)
+		if not bool(result_prewarm_report.get("skipped", false)):
+			# 結果発表の 2D の光の輪（加算合成）。
+			result_fx_layer = ResultFinaleHud.make_render_prewarm_layer()
+			if result_fx_layer != null:
+				add_child(result_fx_layer)
 	# The sudden death shaft is small: built and drawn once with the match (docs 5.5).
 	var sudden_death_prewarm_report: Dictionary = _sudden_death_director.begin_render_prewarm(prewarm_camera)
 	var wall_prewarm_report: Dictionary = _begin_preview_wall_render_prewarm(prewarm_camera)
@@ -1661,6 +1698,15 @@ func _prepare_world_visuals_under_cover() -> void:
 	var particle_prewarm_count := 0
 	if particle_spawner != null and particle_spawner.has_method("begin_render_prewarm"):
 		particle_prewarm_count = int(particle_spawner.call("begin_render_prewarm", prewarm_camera))
+	# のこぎりの台車の火花（走り出すまで出ない）。
+	var saw_sparks: GPUParticles3D = null
+	if game_state.uses_saw_chase() and not _replay_mode:
+		saw_sparks = SawWheelSparks.make_render_prewarm_emitter(prewarm_camera)
+		particle_prewarm_count += 1 if saw_sparks != null else 0
+	# のこぎりに巻き込まれた扉の破片の粒（door_debris_chips.gd）。
+	var door_debris := get_node_or_null("DoorDebrisCourse")
+	if door_debris != null:
+		door_debris.call("begin_render_prewarm", prewarm_camera)
 	var key_hints_prewarmed := false
 	if _countdown_key_hints != null:
 		key_hints_prewarmed = bool(_countdown_key_hints.call("begin_render_prewarm"))
@@ -1701,6 +1747,10 @@ func _prepare_world_visuals_under_cover() -> void:
 		stand_report = {"hits": stand_node.eggs.hits, "misses": stand_node.eggs.misses, "active": stand_node.eggs.active_counts()}
 	if particle_spawner != null and particle_spawner.has_method("end_render_prewarm"):
 		particle_spawner.call("end_render_prewarm")
+	if saw_sparks != null and is_instance_valid(saw_sparks):
+		saw_sparks.queue_free()
+	if door_debris != null and is_instance_valid(door_debris):
+		door_debris.call("end_render_prewarm")
 	if _countdown_key_hints != null:
 		_countdown_key_hints.call("end_render_prewarm")
 	for portrait_viewport: SubViewport in portrait_prewarm:
@@ -1718,6 +1768,8 @@ func _prepare_world_visuals_under_cover() -> void:
 		_ghost_shark_ride_controller.end_return_portal_render_prewarm()
 	if _result_ceremony_director != null:
 		_result_ceremony_director.end_render_prewarm()
+	if result_fx_layer != null and is_instance_valid(result_fx_layer):
+		result_fx_layer.queue_free()
 	_sudden_death_director.end_render_prewarm()
 	if _helicopter_arrival_director != null:
 		_helicopter_arrival_director.end_render_prewarm()
@@ -1743,6 +1795,7 @@ func _prepare_world_visuals_under_cover() -> void:
 	_world_visual_prep_report["particle_prewarm"] = particle_prewarm_count
 	_world_visual_prep_report["key_hints_prewarm"] = key_hints_prewarmed
 	_world_visual_prep_report["kept_materials"] = kept_materials
+	stand_report["spectators"] = _goal_stand_prewarm_spectators
 	_world_visual_prep_report["goal_stand_prewarm"] = stand_report
 	_world_visual_prep_report["ghost_portal_prewarm"] = portal_prewarm_report
 	_world_visual_prep_report["result_ceremony_prewarm"] = result_prewarm_report
@@ -2054,6 +2107,9 @@ func _process(dt: float) -> void:
 		emote_p2 = int(cpu.emote)
 		emote_keys_p2 = int(cpu.emote_keys)
 
+	# ママチャリに乗っている人は、ジャンプのキーを押した瞬間にベルも鳴る（ジャンプはそのまま）。
+	_ring_ride_bells(jump_p1, jump_p2, _is_client)
+
 	# 1P uses a fixed third-person view, so gameplay never captures the mouse.
 	if Input.get_mouse_mode() == Input.MOUSE_MODE_CAPTURED:
 		Input.set_mouse_mode(Input.MOUSE_MODE_VISIBLE)
@@ -2258,6 +2314,8 @@ func _uses_elimination_lasso() -> bool:
 		_elimination_lasso != null
 		and game_state.mode != Constants.MODE_ENDLESS
 		and _elimination_lasso.can_play()
+		# 切り分け用（--finale_skip=lasso）：指定したときだけ、投げ縄を出さずに結果発表へ進む（エンドレスと同じ道）。
+		and FinaleSafety.allowed("lasso")
 	)
 
 
@@ -3580,6 +3638,9 @@ func _on_state_changed(new_state: String) -> void:
 		# 練習のオンラインの見せ方：試合が終わったら「やめる？」は閉じる（結果のカードを出す）
 		if _practice_net_overlay != null:
 			_practice_net_overlay.close_confirm()
+	if not new_state in [Constants.STATE_PLAYING, Constants.STATE_CORRECT, Constants.STATE_GOAL_RACE]:
+		# 結果発表・やり直しなどに扉の破片を残さない。
+		DoorDebrisPiece.vanish_all(get_tree())
 	if new_state != Constants.STATE_GAME_OVER:
 		_elimination_flyover = false
 	if new_state in [Constants.STATE_MENU, Constants.STATE_PRELOADING, Constants.STATE_WAITING_START]:

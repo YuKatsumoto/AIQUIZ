@@ -6,6 +6,7 @@ const STREAK_TIME := 0.12
 const DUST_TIME := 0.22
 var slots: Array[Dictionary] = []
 var cursor := 0
+var _prewarming := false
 
 func _material() -> StandardMaterial3D:
 	var material := StandardMaterial3D.new()
@@ -69,7 +70,37 @@ func spawn(event: Dictionary) -> void:
 	slot["color"] = color
 	_update_slot(slot)
 
+## 試合開始の覆いの下で、押し合いの火花・光・足もとの砂ぼこりを一度描く。
+## 2 人プレイで押し合ったときに初めて出るので、新しい PC ではそこで描画の部品を作って止まる。
+func begin_render_prewarm(camera: Camera3D) -> int:
+	if camera == null or not is_instance_valid(camera) or slots.is_empty():
+		return 0
+	_prewarming = true
+	var slot: Dictionary = slots[0]
+	var root := slot.root as Node3D
+	root.global_position = camera.global_transform * Vector3(0.0, 0.9, -5.0)
+	root.visible = true
+	var pieces: Array = (slot.pieces as Array) + (slot.dust_pieces as Array) + [slot.flash]
+	for index: int in range(pieces.size()):
+		var piece := pieces[index] as MeshInstance3D
+		piece.position = Vector3(-0.8 + 0.1 * index, 0.0, 0.0)
+		piece.scale = Vector3.ONE * 0.08
+		piece.visible = true
+	return pieces.size()
+
+
+## 予熱で出した演出をしまう。次に使うときは spawn が並べ直す。
+func end_render_prewarm() -> void:
+	if not _prewarming:
+		return
+	_prewarming = false
+	if not slots.is_empty():
+		(slots[0].root as Node3D).visible = false
+
+
 func _process(delta: float) -> void:
+	if _prewarming:
+		return
 	for slot: Dictionary in slots:
 		if slot.root.visible and int(slot.get("spawn_frame", -1)) != Engine.get_process_frames():
 			slot.age += delta

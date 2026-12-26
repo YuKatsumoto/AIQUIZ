@@ -623,6 +623,49 @@ func end_ghost_portal_render_prewarm() -> void:
 	_clear_ghost_occlusion_silhouette()
 
 
+## 黒画面中に、幽霊が乗ったサメの試合中の描き方を、カメラの前に置いた一時的なサメで一度描く。
+## 海のサメはカメラに映らないことがあり、乗り手と輪郭の材質は乗ってから初めて付くので、
+## begin_ghost_portal_render_prewarm だけでは、試合中に描画の部品（パイプライン）を作ってしまう。
+## 元に戻す処理はない：呼んだサメは、描いたあと捨てること（海のサメには使わない）。
+##   look &"portal"     … ポータルを通る間：体と乗り手を Stencil 用の材質に差し替える
+##   look &"silhouette" … 壁の向こうにいる間：体と乗り手に輪郭の材質を重ねる
+##   look &""           … 材質はそのまま
+## riders は乗り手の見た目（PlayerController.create_ghost_rider_visual。木に入れておく）。
+## effects が true なら、海から飛び出すときの輪と水しぶき、乗っているあいだの光の粒と航跡も出す。
+func begin_ghost_ride_render_prewarm(look: StringName, riders: Array[Node3D], effects: bool) -> int:
+	_register_ghost_silhouette_meshes(model)
+	for rider: Node3D in riders:
+		if rider != null and is_instance_valid(rider):
+			_register_ghost_silhouette_meshes(rider)
+	var drawn := 0
+	if look == &"portal":
+		_set_ghost_portal_stencil_enabled(true)
+		drawn += _ghost_portal_stencil_surface_count
+	elif look == &"silhouette":
+		_ghost_silhouette_enabled = true
+		_refresh_ghost_overlays()
+		drawn += _ghost_silhouette_meshes.size()
+	if not effects:
+		return drawn
+	for particles: GPUParticles3D in [
+		_wake_particles, _surface_spray, _ghost_breach_particles, _ghost_aura_particles,
+	]:
+		if particles == null:
+			continue
+		if particles.top_level:
+			particles.global_position = global_position + Vector3.UP * 1.4
+		particles.amount_ratio = 1.0
+		particles.restart()
+		particles.emitting = true
+		drawn += 1
+	if _ghost_breach_ring != null:
+		_ghost_breach_ring.global_position = global_position + Vector3.UP * 1.4
+		_ghost_breach_ring.global_basis = Basis.IDENTITY
+		_ghost_breach_ring.visible = true
+		drawn += 1
+	return drawn
+
+
 func _process(delta: float) -> void:
 	var previous_forward := -basis.z
 	_swim_time += delta

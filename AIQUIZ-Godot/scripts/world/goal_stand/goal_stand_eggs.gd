@@ -14,6 +14,7 @@ extends Node3D
 ## capped, and so is everything in the contents. World-space (top_level).
 
 const QualityRules = preload("res://scripts/core/graphics_quality.gd")
+const FinaleSafety = preload("res://scripts/core/finale_safety.gd")
 const GRAVITY := Vector3(0.0, -9.8, 0.0)
 const FLOOR_Y := StageConstants.FLOOR_TOP_Y
 ## Cartoon scale: a real-size egg is a couple of pixels from the finale camera.
@@ -176,6 +177,8 @@ func update(delta: float, camera: Camera3D) -> Array[Dictionary]:
 
 func _impact(egg: MeshInstance3D, point: Vector3, incoming: Vector3, target: Node3D, camera: Camera3D) -> Dictionary:
 	var hit := is_instance_valid(target)
+	if FinaleSafety.is_tracing():
+		FinaleSafety.mark("egg_hit" if hit else "egg_miss")
 	var normal := Vector3.UP
 	var surface := Vector3(point.x, FLOOR_Y, point.z)
 	var splat := {}

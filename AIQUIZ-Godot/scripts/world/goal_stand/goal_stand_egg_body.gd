@@ -6,7 +6,8 @@ extends RefCounted
 ## - A blockman player (PlayerSkinRig parts under its Pelvis): one box per part
 ##   mesh, the mesh's own AABB in its own frame (the data PlayerSkinRig.pick uses).
 ## - A skinned rig (the mascot referee): one capsule per deforming bone, its
-##   radius fitted once to the skin's vertices.
+##   radius measured ahead of time from the skin's vertices (BAKED_CAPSULE_RADII;
+##   never read from the mesh during a match).
 ## Anchors live in the part's (or bone's) frame. frame() hands out a world frame
 ## that is always right-handed: the finale mirrors its stage when P2 wins, and a
 ## splat parented through that mirror would be lit inside out.
@@ -18,6 +19,29 @@ const MIN_CAPSULE_RADIUS := 0.035
 const MIN_CAPSULE_VERTICES := 24
 ## Radius = this percentile of the skin's distances from the bone axis.
 const CAPSULE_PERCENTILE := 0.7
+## 骨ごとのカプセルの半径（m）を前もって測った表（骨の名前 → 半径）。マスコット（HERO_Mascot：結果発表の審判）のぶん。
+## 引き分けの結果発表で観客が卵を投げる的は審判で、以前は最初の卵を投げるフレームに、審判のメッシュ
+## （7 面・約 3 万 4 千枚の三角形）を GPU から読み戻して測っていた。PC によってはそこで数秒止まり、
+## GPU が応答を失ってゲームが落ちた（RTX 5070 Laptop GPU の記録：2.5〜5 秒止まったあと
+## 「Couldn't wait for Vulkan fence (VkResult error -4)」）。だから試合中は測らず、この表を使う。
+## モデルを変えたら tests/goal_stand_egg_capsules_bootstrap.gd が違いを知らせ、測り直した値を出す。
+const BAKED_CAPSULE_RADII := {
+	"DEF-head": 0.497526,
+	"DEF-upper_arm.L": 0.054325,
+	"DEF-forearm.L": 0.048360,
+	"DEF-upper_arm.R": 0.054325,
+	"DEF-forearm.R": 0.048360,
+	"DEF-hips": 0.422515,
+	"DEF-thigh.L": 0.068428,
+	"DEF-shin.L": 0.064292,
+	"DEF-foot.L": 0.151296,
+	"DEF-thigh.R": 0.068428,
+	"DEF-shin.R": 0.064293,
+	"DEF-foot.R": 0.151296,
+}
+## 表にない骨格の見積もり：半径 = 骨の長さ × これ（UNKNOWN_RADIUS_MAX まで）。
+const UNKNOWN_RADIUS_PER_LENGTH := 0.35
+const UNKNOWN_RADIUS_MAX := 0.2
 ## A coplanar neighbour (the lower torso under the chest) extends a face when it is
 ## this close to the face plane and covers its width.
 const COPLANAR := 0.02
@@ -70,16 +94,49 @@ func _add_capsules(skeleton: Skeleton3D) -> void:
 		shapes.append(entry)
 
 
-## Capsules along the deforming bones (+Y in bone space, out to the child bone),
-## each radius fitted to the skin vertices that bone moves the most.
+## Capsules along the deforming bones (+Y in bone space, out to the child bone).
+## 太さ（半径）は前もって測った表（BAKED_CAPSULE_RADII）から取り、試合中はメッシュを読まない。
+## 表にない骨格（表の骨が 1 本もない）は、骨の長さから見積もる。
 static func _fit_capsules(skeleton: Skeleton3D) -> Array[Dictionary]:
+	var known := false
+	for bone in range(skeleton.get_bone_count()):
+		if BAKED_CAPSULE_RADII.has(skeleton.get_bone_name(bone)):
+			known = true
+			break
+	var capsules: Array[Dictionary] = []
+	for bone in range(skeleton.get_bone_count()):
+		var length := bone_span(skeleton, bone)
+		if length <= 0.0:
+			continue
+		var bone_name := skeleton.get_bone_name(bone)
+		var radius := 0.0
+		if known:
+			radius = float(BAKED_CAPSULE_RADII.get(bone_name, 0.0))
+		else:
+			radius = clampf(length * UNKNOWN_RADIUS_PER_LENGTH, MIN_CAPSULE_RADIUS, UNKNOWN_RADIUS_MAX)
+		if radius < MIN_CAPSULE_RADIUS:
+			continue
+		capsules.append({"bone": bone, "length": length, "radius": radius, "name": bone_name})
+	return capsules
+
+
+## 骨の長さ：いちばん遠い子の骨までの距離（子がなければ 0）。
+static func bone_span(skeleton: Skeleton3D, bone: int) -> float:
+	var length := 0.0
+	for child in skeleton.get_bone_children(bone):
+		length = maxf(length, skeleton.get_bone_rest(child).origin.length())
+	return length
+
+
+## 骨ごとの太さを、スキンのメッシュの頂点から測る（その骨がいちばん動かす頂点の、骨の軸からの距離）。
+## 道具とテストのためだけにある：BAKED_CAPSULE_RADII を作り直すときに使う
+## （tests/goal_stand_egg_capsules_bootstrap.gd）。試合中に呼ばないこと。Mesh.surface_get_arrays は
+## メッシュを GPU から読み戻し、読み戻すたびに GPU の仕事が終わるのを待つので、PC によっては数秒止まる。
+static func measure_capsules_from_mesh(skeleton: Skeleton3D) -> Array[Dictionary]:
 	var radial := {}
 	var spans := {}
 	for bone in range(skeleton.get_bone_count()):
-		var length := 0.0
-		for child in skeleton.get_bone_children(bone):
-			length = maxf(length, skeleton.get_bone_rest(child).origin.length())
-		spans[bone] = length
+		spans[bone] = bone_span(skeleton, bone)
 		# A plain Array: appending to a packed array fetched from a dictionary would
 		# only change a copy.
 		radial[bone] = []

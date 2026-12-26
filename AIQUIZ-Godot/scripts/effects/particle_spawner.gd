@@ -266,6 +266,8 @@ func begin_render_prewarm(camera: Camera3D) -> int:
 		ring.transparency = 0.0 if index == 0 else 0.5
 		ring.visible = true
 		drawn += 1
+	if local_push_effects != null and local_push_effects.has_method("begin_render_prewarm"):
+		drawn += int(local_push_effects.call("begin_render_prewarm", camera))
 	return drawn
 
 
@@ -286,6 +288,8 @@ func end_render_prewarm() -> void:
 		ring.visible = false
 		ring.transparency = 0.0
 		ring.scale = SHARK_RING_START_SCALE
+	if local_push_effects != null and local_push_effects.has_method("end_render_prewarm"):
+		local_push_effects.call("end_render_prewarm")
 
 
 func _create_shark_water_column() -> GPUParticles3D:

@@ -112,6 +112,7 @@ const DOOR_COLORS_4 := [
 ]
 const WALL_COLOR := Color(0.50, 0.50, 0.50)
 const BOSS_WALL_COLOR := Color(0.65, 0.15, 0.15)
+const DoorDebrisPiece := preload("res://scripts/world/door_debris_piece.gd")
 ## 壁・扉の塗装鋼板パネル材質（albedo_color は上の色のまま。テクスチャはそれに掛ける変調）。
 const WallMaterials = preload("res://scripts/world/wall_materials.gd")
 ## 問題文の背景パネルと縁（UNSHADED・霧なし）。スタジアムの看板（GOAL ボード）と同じ紺地に明るい鋼色の縁。
@@ -1088,13 +1089,20 @@ func break_door(door_index: int) -> void:
 	# Spawn debris chunks — fine fragmentation
 	var vp := door.get_viewport()
 	var is_preview_subviewport := vp is SubViewport
+	if not is_preview_subviewport:
+		# 扉の下は床に埋まっている。床の中で生まれた破片は下へ抜け落ちるので、見えている所だけを割る。
+		var door_top := door_pos.y + door_size.y * 0.5
+		var door_bottom := maxf(door_pos.y - door_size.y * 0.5, StageConstants.FLOOR_TOP_Y)
+		door_size.y = door_top - door_bottom
+		door_pos.y = (door_top + door_bottom) * 0.5
 	var chunks_x := 2 if is_preview_subviewport else 4
 	var chunks_y := 2 if is_preview_subviewport else 5
 	var chunk_size := Vector3(door_size.x / chunks_x, door_size.y / chunks_y, door_size.z)
 
 	for cx: int in range(chunks_x):
 		for cy: int in range(chunks_y):
-			var chunk := RigidBody3D.new()
+			# 本番の破片は人に当たり、ベルトに乗って流れる（door_debris_piece.gd）。
+			var chunk: RigidBody3D = RigidBody3D.new() if is_preview_subviewport else DoorDebrisPiece.new()
 			chunk.mass = 0.6
 			chunk.gravity_scale = 1.8
 
@@ -1114,10 +1122,6 @@ func break_door(door_index: int) -> void:
 			var offset_x: float = (cx - (chunks_x - 1) * 0.5) * chunk_size.x
 			var offset_y: float = (cy - (chunks_y - 1) * 0.5) * chunk_size.y
 
-			# Collision layers: only collide with floor (layer 1), not players
-			chunk.collision_layer = 0
-			chunk.collision_mask = 1
-
 			# 先にツリーへ追加してから global_position を設定する。
 			# ツリー外で global_position を書くと get_global_transform() が
 			# identity を返し !is_inside_tree() エラーを毎回吐く。
@@ -1131,6 +1135,8 @@ func break_door(door_index: int) -> void:
 				chunk.gravity_scale = 2.35
 				chunk.linear_damp = 0.09
 				chunk.angular_damp = 0.14
+				# 床（層 1）だけに当てる。
+				chunk.collision_layer = 0
 				chunk.collision_mask = 1
 				chunk.apply_central_impulse(
 					Vector3(
@@ -1151,7 +1157,8 @@ func break_door(door_index: int) -> void:
 				vanish_tw.tween_property(mesh_inst, "scale", Vector3.ZERO, 0.34).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_IN)
 				vanish_tw.tween_callback(chunk.queue_free)
 			else:
-				# 本番：前方に飛ばす（画面手前側、+Z方向）＋縮小で消滅
+				# 本番：前方（+Z方向）に飛ばす。落ちたあとはベルトで手前へ戻ってきて、4 秒ほどで縮んで消える。
+				chunk.set(&"mesh_instance", mesh_inst)
 				var scatter_z: float = randf_range(5.0, 15.0)
 				var impulse := Vector3(
 					(randf() - 0.5) * 10.0,
@@ -1164,10 +1171,8 @@ func break_door(door_index: int) -> void:
 					(randf() - 0.5) * 8.0,
 					(randf() - 0.5) * 12.0
 				))
-				var tween := chunk.create_tween()
-				tween.tween_interval(1.5)
-				tween.tween_property(mesh_inst, "scale", Vector3.ZERO, 1.0).set_trans(Tween.TRANS_CUBIC).set_ease(Tween.EASE_IN_OUT)
-				tween.tween_callback(chunk.queue_free)
+	if not is_preview_subviewport:
+		DoorDebrisPiece.trim(get_tree())
 
 func is_solid_frame_occluding_segment(segment_start: Vector3, segment_end: Vector3) -> bool:
 	# Answer doors are intentionally excluded so the x-ray silhouette cannot cover choices.

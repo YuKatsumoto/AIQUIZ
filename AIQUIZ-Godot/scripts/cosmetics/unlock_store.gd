@@ -122,6 +122,9 @@ static func endless_run_qualifies(mode: String, difficulty: String, correct_coun
 ## correct_count は、その試合でいちばん多く正解している人の数。
 static func report_endless_progress(mode: String, difficulty: String, correct_count: int) -> Array[StringName]:
 	var newly: Array[StringName] = []
+	# 廃止中の乗り物は、条件に届いても解放しない（お知らせも出さない）。
+	if RideData.is_retired(RideData.RIDE_MAMACHARI):
+		return newly
 	if endless_run_qualifies(mode, difficulty, correct_count) and unlock(MAMACHARI):
 		newly.append(MAMACHARI)
 	return newly

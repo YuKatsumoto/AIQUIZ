@@ -37,6 +37,9 @@ func _ready() -> void:
 	_game_state.target_count = meta.get("target_count", 10)
 	_game_state.p1_hat = meta.get("p1_hat", 0)
 	_game_state.p2_hat = meta.get("p2_hat", 0)
+	# 乗り物は記録のとおりに出す（古い記録には無いので、なし）。記録した人が解放していたものなので、解放の確認はしない。
+	_game_state.p1_ride = clampi(int(meta.get("p1_ride", RideData.RIDE_NONE)), 0, RideData.RIDE_COUNT - 1)
+	_game_state.p2_ride = clampi(int(meta.get("p2_ride", RideData.RIDE_NONE)), 0, RideData.RIDE_COUNT - 1)
 	_game_state.p1_toon_preset = ToonPresets.normalize(int(meta.get("p1_toon_preset", 0)))
 	_game_state.p2_toon_preset = ToonPresets.normalize(int(meta.get("p2_toon_preset", 0)))
 	var p1_skin: Variant = meta.get("p1_skin", "")

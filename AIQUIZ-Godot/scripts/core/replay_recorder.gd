@@ -71,6 +71,9 @@ func start_recording(gs: QuizGameState) -> void:
 		# 試合で見えていた色（ローカル2人対戦なら あたまは標準色）をそのまま残す
 		"p1_skin": PlayerSkin.to_code(gs.get_display_skin(1), 1),
 		"p2_skin": PlayerSkin.to_code(gs.get_display_skin(2), 2),
+		# 乗り物（0 = なし、1 = ママチャリ）。オンラインは相手へ送っていないので、記録しない。
+		"p1_ride": 0 if gs.net_online else gs.p1_ride,
+		"p2_ride": 0 if gs.net_online else gs.p2_ride,
 		"timestamp": int(Time.get_unix_time_from_system()),
 		"version": 4,
 		"hp_enabled": gs.uses_hp(),

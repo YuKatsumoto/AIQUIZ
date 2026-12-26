@@ -89,6 +89,7 @@ const GHOST_RIDER_BIND_TRANSFORMS_META := &"ghost_mount_bind_transforms"
 const GHOST_RIDER_MOUNT_SCALE_META := &"ghost_mount_scale"
 const GHOST_RIDER_MOUNT_TRANSFORM_META := &"ghost_mount_target_transform"
 const GHOST_RIDER_BIND_PELVIS_META := &"ghost_rider_bind_pelvis"
+const FinaleSafety = preload("res://scripts/core/finale_safety.gd")
 const GHOST_SOUL_SHADER := preload("res://assets/ghost_rider/ghost_soul.gdshader")
 const GHOST_RIDER_SOLID_SHADER := preload("res://assets/ghost_rider/ghost_rider_solid.gdshader")
 const GHOST_RIDER_RIM_P1 := Color(1.0, 0.6, 0.24, 1.0)
@@ -304,8 +305,16 @@ var _p2_rig: AnimationRig = AnimationRig.new("P2")
 var _ride_rigs: Dictionary = {}
 ## 乗り方（座る・立ちこぎ・片足をつく・空中）。{player_index: MamachariRide}。降りると捨てる。
 var _ride_controls: Dictionary = {}
-## 乗っているあいだの、前のフレームの位置。{player_index: {local_z, x}}
+## 乗っているあいだの、前のフレームの位置。{player_index: {local_z, x, scroll}}
 var _ride_motion: Dictionary = {}
+## 前のフレームの「のけぞり」の残り時間。増えたら、新しく壁にぶつかったとわかる。{player_index: float}
+var _ride_damage_time: Dictionary = {}
+## リプレイでベルを鳴らすための、前のフレームのジャンプの合図。{player_index: bool}
+var _ride_jump_seen: Dictionary = {}
+## 乗り手が投げ出されたあと、転がっている自転車。{player_index: MamachariWreck}
+var _ride_wrecks: Dictionary = {}
+## 前のフレームの試合の状態（新しい試合が始まったら、自転車を新品に戻す）。
+var _ride_last_state: String = ""
 ## 乗り物に乗ったまま進める状態（それ以外の特殊な場面では降りて、今までどおりの姿になる）。
 const RIDE_STATES: Array[String] = [
 	Constants.STATE_WAITING_START, Constants.STATE_FLYOVER, Constants.STATE_COUNTDOWN,
@@ -3859,14 +3868,15 @@ static func apply_ghost_soul_look(root: Node3D, player_index: int) -> void:
 			_prepare_ghost_rider_materials(mesh_instance, player_index)
 		mesh_instance.material_override = mesh_instance.get_meta(&"ghost_soul_material")
 	var aura := root.find_child("GhostAura", true, false) as GPUParticles3D
-	if aura == null:
+	var glow := root.find_child("GhostGlow", true, false) as Light3D
+	if aura == null and glow == null:
 		_add_ghost_rider_aura(root, player_index)
-	else:
+		return
+	if aura != null:
 		aura.visible = true
 		aura.emitting = true
-		var glow := root.find_child("GhostGlow", true, false) as Light3D
-		if glow != null:
-			glow.visible = true
+	if glow != null:
+		glow.visible = true
 
 
 ## 幽霊の姿をやめて、apply_ghost_soul_look の前の見た目へ戻す（サドンデスへ行くときに体が戻る。
@@ -4585,11 +4595,12 @@ func prepare_for_loading(gs: QuizGameState) -> void:
 		set_toon_preset(2, ToonPresets.resolve_player_preset(gs, 2))
 	_sync_skins_from_state(gs)
 	# 乗り物のモデルも黒画面のうちに作っておく（試合中に初めて出すと、そのフレームが重くなる）。
-	if not gs.net_online and not gs.is_replay:
-		if gs.p1_ride == RideData.RIDE_MAMACHARI:
-			_ensure_ride_rig(1)
-		if gs.num_players >= 2 and gs.p2_ride == RideData.RIDE_MAMACHARI:
-			_ensure_ride_rig(2)
+	# 凹ませる部品の写しも、ここで作る。
+	if not gs.net_online:
+		if RideData.active(gs.p1_ride) == RideData.RIDE_MAMACHARI:
+			_prepare_ride_rig(1)
+		if gs.num_players >= 2 and RideData.active(gs.p2_ride) == RideData.RIDE_MAMACHARI:
+			_prepare_ride_rig(2)
 	if not has_intro_arrival():
 		return
 	var count := 2 if gs.num_players >= 2 else 1
@@ -5218,18 +5229,28 @@ func update_from_state(gs: QuizGameState) -> void:
 ## その人が、いま乗り物に乗った姿で出るか。見た目だけで、当たり判定や速さは変えない。
 func _ride_is_mounted(gs: QuizGameState, player_index: int) -> bool:
 	var is_p1 := player_index == 1
-	if (gs.p1_ride if is_p1 else gs.p2_ride) != RideData.RIDE_MAMACHARI:
+	if RideData.active(gs.p1_ride if is_p1 else gs.p2_ride) != RideData.RIDE_MAMACHARI:
 		return false
-	# オンライン対戦とリプレイは、乗り物の番号をまだ送り・記録していない。
-	if gs.net_online or gs.is_replay or not (gs.game_state in RIDE_STATES):
+	# オンライン対戦は、乗り物の番号をまだ送っていない。
+	if gs.net_online or not (gs.game_state in RIDE_STATES):
 		return false
 	if not (gs.p1_alive if is_p1 else gs.p2_alive):
 		return false
+	# 海（サメ待ち・かまれた）・練習でのこぎりに捕まった
 	if (gs.p1_waiting_for_shark if is_p1 else gs.p2_waiting_for_shark) or gs.is_practice_bitten(player_index):
 		return false
+	if gs.is_practice_saw_caught(player_index):
+		return false
+	# ゴールして観客席の前で待っている・リザルトの演出が始まっている
+	if gs.result_presentation_active or (gs.game_state == Constants.STATE_GOAL_RACE and gs.has_player_reached_goal(player_index)):
+		return false
+	# 脱落してゴーストになった・投げ縄で消えている
 	if gs.is_result_ghost(player_index) or (lasso_hidden_mask & (1 if is_p1 else 2)) != 0:
 		return false
+	# ゴーストの体当たりで転がっている・起き上がっている・ヘリやゴンドラから降りる途中
 	if _ghost_hit_ragdolls.has(player_index) or _ghost_hit_landing.has(player_index) or has_pose_handoff(player_index):
+		return false
+	if _intro_cabin_rides.has(player_index):
 		return false
 	if (_p1_result_exploded if is_p1 else _p2_result_exploded):
 		return false
@@ -5237,6 +5258,27 @@ func _ride_is_mounted(gs: QuizGameState, player_index: int) -> bool:
 	if (gs.p1_emote if is_p1 else gs.p2_emote) > 0:
 		return false
 	return (gs.player_y if is_p1 else gs.player2_y) > -0.5
+
+
+## 乗っていた自転車を、消さずに転がす場面か。壁・のこぎりで脱落したときと、コースから落ちたとき。
+func _ride_wreck_reason(gs: QuizGameState, player_index: int) -> StringName:
+	var is_p1 := player_index == 1
+	if RideData.active(gs.p1_ride if is_p1 else gs.p2_ride) != RideData.RIDE_MAMACHARI:
+		return &""
+	if gs.net_online or not (gs.game_state in RIDE_STATES or gs.game_state == Constants.STATE_GAME_OVER):
+		return &""
+	if _is_preview_subviewport():
+		return &""
+	var alive := gs.p1_alive if is_p1 else gs.p2_alive
+	if not alive:
+		if (gs.p1_wall_impact if is_p1 else gs.p2_wall_impact) or (gs.p1_saw_killed if is_p1 else gs.p2_saw_killed):
+			return &"crash"
+		return &""
+	if (gs.p1_waiting_for_shark if is_p1 else gs.p2_waiting_for_shark) or gs.is_practice_bitten(player_index):
+		return &""
+	if (gs.player_y if is_p1 else gs.player2_y) <= -0.5:
+		return &"fall"
+	return &""
 
 
 func _ride_rig(player_index: int) -> MamachariRig:
@@ -5263,6 +5305,13 @@ func _ensure_ride_rig(player_index: int) -> MamachariRig:
 	return rig
 
 
+## 試合の準備：モデルと、凹ませる部品の写しを作っておく。
+func _prepare_ride_rig(player_index: int) -> void:
+	var rig := _ensure_ride_rig(player_index)
+	if rig != null and not _is_preview_subviewport():
+		rig.damage.prepare()
+
+
 func _hide_rides() -> void:
 	for player_index: int in [1, 2]:
 		_dismount_ride(player_index)
@@ -5275,15 +5324,59 @@ func _dismount_ride(player_index: int) -> void:
 		MamachariRider.release_hands(p1_parts if player_index == 1 else p2_parts)
 	_ride_motion.erase(player_index)
 	_ride_controls.erase(player_index)
+	_ride_damage_time.erase(player_index)
+
+
+## 乗っている自転車のベルを鳴らす（その人のジャンプのキーが押されたとき）。鳴らしたら true。
+func ring_ride_bell(player_index: int) -> bool:
+	var ride := _ride_controls.get(player_index) as MamachariRide
+	var rig := _ride_rig(player_index)
+	if ride == null or rig == null or not rig.visible:
+		return false
+	ride.ring_bell()
+	# 2人のベルは、少し音の高さを変える。
+	AudioManager.play_sfx(&"bike_bell", 0.0, 1.0 if player_index == 1 else 1.07)
+	return true
+
+
+## 転がっている自転車を片付ける。
+func clear_ride_wrecks() -> void:
+	for player_index: int in _ride_wrecks.keys():
+		# 片付いたあとの自転車（遠くへ流れた・海へ落ちた）は、もう無い。
+		if is_instance_valid(_ride_wrecks[player_index]):
+			(_ride_wrecks[player_index] as MamachariWreck).queue_free()
+	_ride_wrecks.clear()
 
 
 func _update_rides(gs: QuizGameState) -> void:
 	var dt := get_process_delta_time()
+	# 新しい試合が始まったら、自転車を新品に戻す（凹みは1試合のあいだだけ積み重なる）。
+	var fresh_states: Array[String] = [Constants.STATE_WAITING_START, Constants.STATE_FLYOVER, Constants.STATE_COUNTDOWN]
+	if gs.game_state != _ride_last_state:
+		if gs.game_state in fresh_states and not (_ride_last_state in RIDE_STATES):
+			clear_ride_wrecks()
+			for player_index: int in [1, 2]:
+				var old_rig := _ride_rig(player_index)
+				if old_rig != null:
+					old_rig.repair()
+		_ride_last_state = gs.game_state
+	for player_index: int in _ride_wrecks.keys():
+		if not is_instance_valid(_ride_wrecks[player_index]):
+			_ride_wrecks.erase(player_index)
+			continue
+		var wreck := _ride_wrecks[player_index] as MamachariWreck
+		wreck.conveyor_speed = gs._active_wall_speed if gs.game_state == Constants.STATE_PLAYING else 0.0
 	for player_index: int in [1, 2]:
 		var is_p1 := player_index == 1
 		var parts: Dictionary = p1_parts if is_p1 else p2_parts
 		var container: Node3D = self if is_p1 else p2_container
 		if container == null or parts.is_empty() or not _ride_is_mounted(gs, player_index):
+			var mounted_rig := _ride_rig(player_index)
+			if mounted_rig != null and mounted_rig.visible and _ride_controls.has(player_index):
+				var reason := _ride_wreck_reason(gs, player_index)
+				if reason != &"":
+					_wreck_ride(gs, player_index, reason)
+					continue
 			_dismount_ride(player_index)
 			continue
 		var rig := _ensure_ride_rig(player_index)
@@ -5310,21 +5403,89 @@ func _drive_ride(gs: QuizGameState, player_index: int, ride: MamachariRide, dt: 
 	# 画面の中での動き（コンベアに対してではなく、カメラに対して）。前へ押すと正になる。
 	var push_speed := 0.0
 	var side_speed := 0.0
+	var scroll_speed := 0.0
 	if not motion.is_empty() and dt > 0.0:
 		push_speed = (local_z - float(motion.local_z)) / dt
 		side_speed = (side - float(motion.x)) / dt
-		if absf(push_speed) > RIDE_MAX_SPEED or absf(side_speed) > RIDE_MAX_SPEED:
+		scroll_speed = (gs.world_scroll_z - float(motion.scroll)) / dt
+		if absf(push_speed) > RIDE_MAX_SPEED or absf(side_speed) > RIDE_MAX_SPEED or absf(scroll_speed) > RIDE_MAX_SPEED:
 			push_speed = 0.0
 			side_speed = 0.0
-	_ride_motion[player_index] = {"local_z": local_z, "x": side}
+			scroll_speed = 0.0
+	_ride_motion[player_index] = {"local_z": local_z, "x": side, "scroll": gs.world_scroll_z}
 	# コンベアが流れているあいだは、その速さで地面が後ろへ動く。
-	var ground_speed := push_speed
-	if gs.game_state == Constants.STATE_PLAYING:
-		ground_speed += gs._active_wall_speed
+	# 状態を止めて描く画面（メニューやカスタマイズのプレビュー）では流れが測れないので、壁の速さを使う。
+	var conveyor_stopped := gs.practice_rules != null and is_zero_approx(gs.practice_rules.world_speed)
+	if is_zero_approx(scroll_speed) and gs.game_state == Constants.STATE_PLAYING and not gs.is_replay and not conveyor_stopped:
+		scroll_speed = gs._active_wall_speed
+	var ground_speed := push_speed + scroll_speed
 	ride.yaw = ride_yaw
 	ride.base_position = Vector3(0.0, BASE_Y, 0.0)
+	var rig := ride.rig
+	# 壁にぶつかった（不正解でハートが減った）：自転車が凹み、乗り手が前へ投げ出されてのけぞる。
+	var remaining := gs.get_damage_time(player_index) if gs.uses_hp() else 0.0
+	if remaining > float(_ride_damage_time.get(player_index, 0.0)) + 0.2:
+		ride.begin_hit(MamachariDamage._signed(rig.damage.wall_hits * 5 + player_index))
+		if not _is_preview_subviewport():
+			rig.damage.wall_hit(_ride_wall_normal(rig))
+	_ride_damage_time[player_index] = remaining
+	ride.hit_elapsed = QuizGameState.DAMAGE_FLASH_DURATION - remaining if remaining > 0.0 else -1.0
+	# リプレイでは、記録されたジャンプに合わせてベルを鳴らす（試合ではキーを押した瞬間に GameWorld が鳴らす）。
+	var jumped := gs.p1_jump_trigger if is_p1 else gs.p2_jump_trigger
+	if gs.is_replay and jumped and not bool(_ride_jump_seen.get(player_index, false)):
+		ring_ride_bell(player_index)
+	_ride_jump_seen[player_index] = jumped
 	# 向きを反転しているプレビューでは、左右も反転する。
 	ride.update(dt, ground_speed, push_speed, side_speed * cos(ride_yaw), rise, height <= 0.02, moving_back)
+	if ride.fall_started:
+		AudioManager.play_sfx(&"bike_skid")
+	if ride.fall_impact and not _is_preview_subviewport():
+		rig.damage.side_scrape(ride.fall_side < 0.0)
+
+
+## 車体から見た、壁のある向き（モデルの座標）。車体が斜めを向いていれば、先に当たる角が変わる。
+func _ride_wall_normal(rig: MamachariRig) -> Vector3:
+	return rig.transform.basis.orthonormalized().inverse() * (Basis(Vector3.UP, ride_yaw) * Vector3.BACK)
+
+
+## 乗り手が投げ出された：自転車を入れ物から外して、凹んだまま転がす。
+func _wreck_ride(gs: QuizGameState, player_index: int, reason: StringName) -> void:
+	var is_p1 := player_index == 1
+	var rig := _ride_rig(player_index)
+	var host := get_parent()
+	if rig == null or host == null:
+		_dismount_ride(player_index)
+		return
+	var motion: Dictionary = _ride_motion.get(player_index, {})
+	var ride := _ride_controls.get(player_index) as MamachariRide
+	var roll_speed := gs._active_wall_speed if gs.game_state == Constants.STATE_PLAYING else 0.0
+	var side_sign := -1.0 if is_p1 else 1.0
+	if absf(rig.global_position.x) > 0.3:
+		side_sign = signf(rig.global_position.x)
+	var velocity := Vector3.ZERO
+	var spin := Vector3.ZERO
+	if reason == &"crash":
+		# 壁にぶつかって、はね返されて宙を舞う。最後の一撃のぶんも凹ませる。
+		rig.damage.wall_hit(_ride_wall_normal(rig), 1.4)
+		velocity = Vector3(1.6 * side_sign, 5.2, -6.5)
+		spin = Vector3(5.5, 1.8 * side_sign, 2.4 * side_sign)
+	else:
+		# コースから落ちた：そのときの勢いのまま落ちていく。
+		var dt := maxf(get_process_delta_time(), 0.001)
+		var side_now := gs.player_x if is_p1 else gs.player2_x
+		var side_speed := (side_now - float(motion.get("x", side_now))) / dt
+		velocity = Vector3(clampf(side_speed, -9.0, 9.0), minf(gs.player_vel_y if is_p1 else gs.player2_vel_y, 0.0), 0.0)
+		spin = Vector3(0.6, 0.4 * side_sign, -1.8 * signf(side_speed) if absf(side_speed) > 0.5 else 1.2 * side_sign)
+	if ride != null:
+		ride.hit_elapsed = -1.0
+	MamachariRider.release_hands(p1_parts if is_p1 else p2_parts)
+	if _ride_wrecks.has(player_index) and is_instance_valid(_ride_wrecks[player_index]):
+		(_ride_wrecks[player_index] as MamachariWreck).queue_free()
+	_ride_wrecks[player_index] = MamachariWreck.launch(rig, host, velocity, spin, roll_speed)
+	_ride_rigs.erase(player_index)
+	_ride_motion.erase(player_index)
+	_ride_controls.erase(player_index)
+	_ride_damage_time.erase(player_index)
 
 
 ## Start [param player_index]'s parts at [param pose] (part key -> global Transform3D, the same
@@ -6029,6 +6190,10 @@ func begin_duo_render_prewarm(camera: Camera3D, holder: Node3D) -> int:
 	presenter.play_mount_impact(camera.global_transform * Vector3(0.6, -0.4, -6.0), Vector3.UP)
 	for _step: int in range(3):
 		presenter.update_effects(1.0 / 60.0, true)
+	# 魂の尾は動いたぶんしか形ができない。update_effects のあとに置く（update_effects は尾を作り直す）。
+	presenter.show_trail_for_prewarm(
+		camera.global_transform * Vector3(-0.6, 0.4, -6.0), camera.global_transform * Vector3(0.6, 1.0, -6.0)
+	)
 	return drawn
 
 
@@ -6473,7 +6638,9 @@ static func _prepare_ghost_rider_materials(mesh_instance: MeshInstance3D, player
 	base.a = 1.0
 	var rim := GHOST_RIDER_RIM_P1 if player_index == 1 else GHOST_RIDER_RIM_P2
 	var soul := ShaderMaterial.new()
-	soul.shader = GHOST_SOUL_SHADER
+	# 切り分け用（--finale_skip=ghost_look）：指定したときだけ、半透明の魂のシェーダーを使わず、
+	# 騎乗中と同じ不透明のシェーダーで描く（部品の入れ替えのしくみは変えない）。
+	soul.shader = GHOST_SOUL_SHADER if FinaleSafety.allowed("ghost_look") else GHOST_RIDER_SOLID_SHADER
 	soul.set_shader_parameter("albedo", base)
 	soul.set_shader_parameter("rim_color", rim)
 	var solid := ShaderMaterial.new()
@@ -6787,49 +6954,52 @@ static func _add_ghost_rider_aura(rider: Node3D, player_index: int) -> void:
 		if player_index == 1
 		else Color(0.18, 0.68, 1.0, 0.74)
 	)
-	var aura := GPUParticles3D.new()
-	aura.name = "GhostAura"
-	aura.position = Vector3(0.0, 1.0, 0.0)
-	aura.amount = 18
-	aura.lifetime = 0.85
-	aura.randomness = 0.42
-	aura.visibility_aabb = AABB(Vector3(-1.2, -1.2, -1.2), Vector3(2.4, 3.0, 2.4))
-	var process_material := ParticleProcessMaterial.new()
-	process_material.emission_shape = ParticleProcessMaterial.EMISSION_SHAPE_SPHERE
-	process_material.emission_sphere_radius = 0.55
-	process_material.direction = Vector3.UP
-	process_material.spread = 32.0
-	process_material.initial_velocity_min = 0.18
-	process_material.initial_velocity_max = 0.55
-	process_material.gravity = Vector3(0.0, 0.35, 0.0)
-	process_material.scale_min = 0.55
-	process_material.scale_max = 1.25
-	aura.process_material = process_material
-	var mote_mesh := SphereMesh.new()
-	mote_mesh.radius = 0.028
-	mote_mesh.height = 0.075
-	# Default spheres are 4096 triangles per particle; 12x6 reads the same at droplet size.
-	mote_mesh.radial_segments = 12
-	mote_mesh.rings = 6
-	var mote_material := StandardMaterial3D.new()
-	mote_material.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-	mote_material.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-	mote_material.albedo_color = aura_color
-	mote_material.emission_enabled = true
-	mote_material.emission = Color(aura_color.r, aura_color.g, aura_color.b, 1.0)
-	mote_material.emission_energy_multiplier = 1.8
-	mote_mesh.material = mote_material
-	aura.draw_pass_1 = mote_mesh
-	rider.add_child(aura)
-
-	var glow := OmniLight3D.new()
-	glow.name = "GhostGlow"
-	glow.position = Vector3(0.0, 1.0, 0.0)
-	glow.light_color = Color(aura_color.r, aura_color.g, aura_color.b, 1.0)
-	glow.light_energy = 0.45
-	glow.omni_range = 3.2
-	glow.shadow_enabled = false
-	rider.add_child(glow)
+	# 切り分け用（--finale_skip=ghost_aura / ghost_glow）：指定したときだけ、昇る光の粒・淡い灯りを付けない。
+	# 付けないときは、粒子のノードも材質も作らない（GPU に何も渡さない）。
+	if FinaleSafety.allowed("ghost_aura"):
+		var aura := GPUParticles3D.new()
+		aura.name = "GhostAura"
+		aura.position = Vector3(0.0, 1.0, 0.0)
+		aura.amount = 18
+		aura.lifetime = 0.85
+		aura.randomness = 0.42
+		aura.visibility_aabb = AABB(Vector3(-1.2, -1.2, -1.2), Vector3(2.4, 3.0, 2.4))
+		var process_material := ParticleProcessMaterial.new()
+		process_material.emission_shape = ParticleProcessMaterial.EMISSION_SHAPE_SPHERE
+		process_material.emission_sphere_radius = 0.55
+		process_material.direction = Vector3.UP
+		process_material.spread = 32.0
+		process_material.initial_velocity_min = 0.18
+		process_material.initial_velocity_max = 0.55
+		process_material.gravity = Vector3(0.0, 0.35, 0.0)
+		process_material.scale_min = 0.55
+		process_material.scale_max = 1.25
+		aura.process_material = process_material
+		var mote_mesh := SphereMesh.new()
+		mote_mesh.radius = 0.028
+		mote_mesh.height = 0.075
+		# Default spheres are 4096 triangles per particle; 12x6 reads the same at droplet size.
+		mote_mesh.radial_segments = 12
+		mote_mesh.rings = 6
+		var mote_material := StandardMaterial3D.new()
+		mote_material.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+		mote_material.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+		mote_material.albedo_color = aura_color
+		mote_material.emission_enabled = true
+		mote_material.emission = Color(aura_color.r, aura_color.g, aura_color.b, 1.0)
+		mote_material.emission_energy_multiplier = 1.8
+		mote_mesh.material = mote_material
+		aura.draw_pass_1 = mote_mesh
+		rider.add_child(aura)
+	if FinaleSafety.allowed("ghost_glow"):
+		var glow := OmniLight3D.new()
+		glow.name = "GhostGlow"
+		glow.position = Vector3(0.0, 1.0, 0.0)
+		glow.light_color = Color(aura_color.r, aura_color.g, aura_color.b, 1.0)
+		glow.light_energy = 0.45
+		glow.omni_range = 3.2
+		glow.shadow_enabled = false
+		rider.add_child(glow)
 
 # ============================================================
 # Hat Management

@@ -94,6 +94,10 @@ const SFX_CUES := {
 	&"push_kick": {"files": ["se_lab/push_kick.ogg"], "volume_db": -13.0, "pitch_jitter": 0.05, "min_interval": 0.08},
 	&"jump_land": {"files": ["se_lab/jump_land.ogg"], "volume_db": -5.0, "pitch_jitter": 0.06, "min_interval": 0.05},
 	&"countdown_beep": {"files": ["game/countdown_beep.ogg"], "volume_db": -10.0, "pitch_jitter": 0.0, "min_interval": 0.3},
+	# ママチャリ（シークレットの乗り物）：ジャンプのキーで鳴るベル（チリンチリン）と、切り返しすぎて滑ったときのタイヤの音。
+	# このゲーム用に合成した（tools/audio/make_bike_sfx.py）。
+	&"bike_bell": {"files": ["game/bike_bell.ogg"], "volume_db": -7.0, "pitch_jitter": 0.012, "min_interval": 0.12},
+	&"bike_skid": {"files": ["game/bike_skid.ogg"], "volume_db": -9.0, "pitch_jitter": 0.05, "min_interval": 0.4},
 	&"countdown_go": {"files": ["game/countdown_go.ogg"], "volume_db": -10.0, "pitch_jitter": 0.0, "min_interval": 0.5},
 	# The practice (tutorial, docs/new_tutorial/phase9_design.md 2章), synthesized for this game (tools/audio/make_practice_sfx.py):
 	# Hatena's speech bubble, a task's check mark, the clear card's stamp, the rewind after a miss, the 1-2 fence bounce,

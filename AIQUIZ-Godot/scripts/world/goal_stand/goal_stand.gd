@@ -30,6 +30,7 @@ const SPECTATOR_SHADER: Shader = preload("res://shaders/goal_stand_spectator.gds
 const LED_SHADER: Shader = preload("res://shaders/goal_stand_scoreboard_led.gdshader")
 const Motion = preload("res://scripts/world/result_finale/result_finale_motion.gd")
 const QualityRules = preload("res://scripts/core/graphics_quality.gd")
+const FinaleSafety = preload("res://scripts/core/finale_safety.gd")
 const LAYOUT_PATH := "res://assets/goal_stand/goal_stand_layout.json"
 const CLIPS_PATH := "res://assets/goal_stand/goal_stand_clips.json"
 
@@ -616,6 +617,36 @@ func fill_crowd() -> void:
 	_spawn_some(_slots.size())
 
 
+## 試合開始の覆いの下で、観客を役ごとに 1 人ずつカメラの前に座らせて一度描く（GameWorld が予熱用に作った席で呼ぶ）。
+## 観客は試合が始まってから少しずつ席に着き、遠いうちは描かれない（visibility_range_end）ので、ここで描いて
+## おかないと、コースの途中で初めて描かれて、新しい PC ではそこで止まる。持ち物と看板はすべて出す。
+func spawn_render_prewarm_sample(camera: Camera3D) -> int:
+	if camera == null or not is_instance_valid(camera) or not is_inside_tree():
+		return 0
+	var picked := {}
+	for slot: Dictionary in _slots:
+		var kind := int(slot.get("kind", Kind.FAN))
+		# 看板は陣営ごとに絵が違う。ほかの役は 1 人でよい。
+		var key := "%d/%d" % [kind, int(slot.get("team", 0)) if kind == Kind.SIGN else 0]
+		if not picked.has(key):
+			picked[key] = slot
+	var seated := 0
+	for slot: Dictionary in picked.values():
+		var s := _spawn(slot)
+		spectators.append(s)
+		if s.kind == Kind.CARRIER:
+			s.kid = _spawn_kid(s)
+		for sample: Spectator in [s, s.kid]:
+			if sample == null:
+				continue
+			for prop: Variant in sample.props.values():
+				if prop is MeshInstance3D and is_instance_valid(prop):
+					(prop as MeshInstance3D).visible = true
+		s.root.global_position = camera.global_transform * Vector3(-5.0 + 0.6 * seated, -1.4, -10.0)
+		seated += 1
+	return seated
+
+
 func _spawn_some(amount: int) -> void:
 	while amount > 0 and not _slots.is_empty():
 		var slot: Dictionary = _slots.pop_front()
@@ -895,6 +926,10 @@ func _clip_length(clip: StringName) -> float:
 
 # ------------------------------------------------------------------ per frame
 
+## 観客が卵を投げる的が今あるか（足あとの記録用。FinaleSafety.mark）。
+var _had_egg_target := false
+
+
 ## `director` is the ResultCeremonyDirector (egg target and ceremony clock).
 ## `reel_ready` is true when the match just played is on disk (MatchReel.is_ready, or
 ## there is no reel): the scoreboard then hands over to the AIQUIZ VISION programme.
@@ -931,6 +966,10 @@ func _update(delta: float, state: QuizGameState, director: Node, camera: Camera3
 		return
 	_refresh_after_sudden_death(state, mood)
 	var target := _egg_target(director) if bool(mood.get("eggs", false)) else null
+	if is_instance_valid(target) != _had_egg_target:
+		_had_egg_target = is_instance_valid(target)
+		FinaleSafety.mark("egg_target_on" if _had_egg_target else "egg_target_off",
+			{"fluid": eggs.contents != null and eggs.contents.fluid != null})
 	eggs.support = _egg_support(director) if is_instance_valid(target) else {}
 	_arm_waiting_throwers(is_instance_valid(target))
 	_egg_turn = _pick_egg_turn() if is_instance_valid(target) else null

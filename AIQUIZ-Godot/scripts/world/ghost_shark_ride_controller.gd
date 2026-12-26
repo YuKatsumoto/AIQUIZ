@@ -937,6 +937,29 @@ func begin_return_portal_render_prewarm(prewarm_camera: Camera3D) -> Dictionary:
 		possessed.position = Vector3(0.0, -1.6, -9.0)
 		possessed.begin_ghost_possession(PlayerController.P2_BODY)
 		report["possessed_shark"] = true
+		# 海から飛び出すときの輪と水しぶき、乗っているあいだの光の粒と航跡。
+		report["ride_effects"] = possessed.begin_ghost_ride_render_prewarm(&"", [], true)
+	# 乗っているあいだにだけ出る描き方：ポータルを通る間（体と乗り手を Stencil 用の材質に差し替える）と、
+	# 壁の向こうにいる間（体と乗り手に輪郭の材質を重ねる）。乗り手は帽子と体つきで頂点の形式が変わるので、
+	# P1・P2 の両方を乗せる。どれも試合中に初めて出ると、新しい PC ではそこで止まる。
+	report["ride_looks"] = 0
+	var looks: Array[StringName] = [&"portal", &"silhouette"]
+	for look_index: int in range(looks.size()):
+		var ridden := PREWARM_SHARK_SCENE.instantiate() as SharkSwimmerScript
+		if ridden == null:
+			continue
+		ridden.name = "RiddenSharkPrewarm_%s" % looks[look_index]
+		ridden.process_mode = Node.PROCESS_MODE_DISABLED
+		_portal_prewarm_root.add_child(ridden)
+		ridden.position = Vector3(-5.0 if look_index == 0 else 5.0, -1.6, -12.0)
+		var riders: Array[Node3D] = _prewarm_riders(
+			ridden.position + Vector3(0.0, 2.2, 0.0), looks[look_index] == &"portal"
+		)
+		report["ride_looks"] = int(report["ride_looks"]) + ridden.begin_ghost_ride_render_prewarm(
+			looks[look_index], riders, false
+		)
+	# ポータルへ入る直前・出た直後の乗り手（標準の不透明の材質。Stencil はまだ付いていない）。
+	report["portal_riders"] = _prewarm_riders(Vector3(0.0, 1.6, -7.5), true).size()
 	_aim_prewarm_restore.clear()
 	for ring: MeshInstance3D in [_aim_ring, _aim_outer_ring]:
 		if ring == null or not is_instance_valid(ring):
@@ -950,6 +973,26 @@ func begin_return_portal_render_prewarm(prewarm_camera: Camera3D) -> Dictionary:
 		and int(report["stencil_surfaces"]) > 0
 	)
 	return report
+
+
+## 予熱用の乗り手を P1・P2 ぶん作って、_portal_prewarm_root（カメラの子）の center の左右に置く。
+## 騎乗中と同じ不透明の見た目にする。portal_safe なら、ポータルを通る間の標準の材質にする。
+func _prewarm_riders(center: Vector3, portal_safe: bool) -> Array[Node3D]:
+	var riders: Array[Node3D] = []
+	if player_controller == null or _portal_prewarm_root == null:
+		return riders
+	for player_index: int in [1, 2]:
+		var rider := player_controller.create_ghost_rider_visual(player_index)
+		if rider == null:
+			continue
+		rider.name = "RiderPrewarmP%d" % player_index
+		_portal_prewarm_root.add_child(rider)
+		rider.position = center + Vector3(-0.8 if player_index == 1 else 0.8, 0.0, 0.0)
+		player_controller.make_ghost_rider_opaque(rider)
+		if portal_safe:
+			player_controller.set_ghost_rider_portal_safe(rider, true)
+		riders.append(rider)
+	return riders
 
 
 func end_return_portal_render_prewarm() -> void:

@@ -13,11 +13,15 @@ SCENE PASSPORT（要点）
 - 寸法（実寸）: 26インチ（タイヤ外径 0.664）、軸距 1.10、BB 高 0.275、ヘッド角・シート角 68°、
   フォークオフセット 0.055、クランク長 0.165、サドル上面 約0.84（いちばん下げた状態）、グリップ高 約1.03。
 - 動く部品は別オブジェクト（原点＝回転の中心）:
-    Steer（原点＝フォーククラウン、ローカル Z＝ステア軸）
-      ├ FrontWheel（前輪の軸） ├ FenderFront ├ Basket ├ BrakeLeverL / BrakeLeverR（レバーの支点）
-    RearWheel（後輪の軸）  Crank（BB） ├ PedalL / PedalR（ペダル軸）
+    Steer（原点＝フォーククラウン、ローカル Z＝ステア軸。ステム・ハンドル・ベル）
+      ├ Fork（原点・向きは Steer と同じ。クラウンから下。ぶつけて曲がるときは、ここを回す）
+      │   ├ FrontWheel（前輪の軸。シェイプキー Buckle ＝ リムのゆがみ） └ FenderFront
+      ├ Basket ├ BrakeLeverL / BrakeLeverR（レバーの支点） └ BellLever（ベルの中心の軸。親指で弾く）
+    RearWheel（後輪の軸。シェイプキー Buckle）  Crank（BB） ├ PedalL / PedalR（ペダル軸）
     Stand（後輪の軸。モデルの姿勢は「上げた」状態）  Saddle（シートポストの頭）
     Frame / FenderRear / ChainCase は動かない（凹みを付けるので別オブジェクト）。
+  凹みはゲーム側で頂点を動かして作る。なめらかに凹むように、チェーンケースの平らな面・泥よけ・かごは
+  頂点の間隔を 1.5 cm ほどにしてある。
 - dynamic: いいえ（ゲーム側のコードで動かす。Blender ではアニメーションを付けない）。
 - LOOK: テクスチャなしの PBR（glTF でそのまま届く値だけ）。フレームはワインレッドの塗装、
   泥よけ・リムはステンレス、かごは亜鉛めっきの針金、サドル・グリップ・タイヤは黒。
@@ -190,6 +194,23 @@ def hull2(a, ra, b, rb, na=20, nb=10):
         t = phi - al + (2 * al) * i / nb
         pts.append((b[0] + rb * cos(t), b[1] + rb * sin(t)))
     return pts
+
+
+def hull2s(a, ra, b, rb, na=24, nb=14, ns=28):
+    """hull2 と同じ輪郭。2つの円をつなぐまっすぐな所にも点を置く（凹みを付ける面のため）。"""
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    length = sqrt(dx * dx + dy * dy)
+    phi = atan2(dy, dx)
+    al = acos(max(-1.0, min(1.0, (ra - rb) / length)))
+    arc_a = [(a[0] + ra * cos(phi + al + (2 * pi - 2 * al) * i / na), a[1] + ra * sin(phi + al + (2 * pi - 2 * al) * i / na))
+             for i in range(na + 1)]
+    arc_b = [(b[0] + rb * cos(phi - al + (2 * al) * i / nb), b[1] + rb * sin(phi - al + (2 * al) * i / nb))
+             for i in range(nb + 1)]
+
+    def between(p, q):
+        return [(p[0] + (q[0] - p[0]) * i / ns, p[1] + (q[1] - p[1]) * i / ns) for i in range(1, ns)]
+
+    return arc_a + between(arc_a[-1], arc_b[0]) + arc_b + between(arc_b[-1], arc_a[0])
 
 
 def _frames(pts, closed):
@@ -421,8 +442,8 @@ def fender_section(radius=R_FENDER, half=0.029, crown=0.011, thick=0.0015, n=9):
 def build_fender_rear():
     p = Part("FenderRear")
     axle = P(0.0, R_TIRE)
-    p.lathe(fender_section(), axle, X, FWD, "STAINLESS", 27, radians(8), radians(170), ref2=UP, closed=True, caps=True)
-    p.lathe(fender_section(), axle, X, FWD, "PAINT_WHITE", 5, radians(170), radians(200), ref2=UP, closed=True, caps=True)
+    p.lathe(fender_section(), axle, X, FWD, "STAINLESS", 72, radians(8), radians(170), ref2=UP, closed=True, caps=True)
+    p.lathe(fender_section(), axle, X, FWD, "PAINT_WHITE", 13, radians(170), radians(200), ref2=UP, closed=True, caps=True)
     for sg in (-1, 1):
         for deg in (150, 197):
             p.tube([P(-0.006, 0.346, sg * 0.067), WP(0.0, deg, 0.342, sg * 0.031)], 0.002, "CHROME", 5)
@@ -441,11 +462,12 @@ def build_chain_case():
     ra, rb = 0.108, 0.066
 
     def ring(da, db, s, k=1.0):
-        return [P(f, u, s) for f, u in hull2(a, max((ra - da) * k, 0.002), b, max((rb - db) * k, 0.002))]
+        return [P(f, u, s) for f, u in hull2s(a, max((ra - da) * k, 0.002), b, max((rb - db) * k, 0.002))]
 
-    rings = [ring(0, 0, -0.036), ring(0, 0, -0.068), ring(0.006, 0.006, -0.074), ring(0.016, 0.014, -0.074),
-             ring(0.019, 0.017, -0.0715), ring(0.019, 0.017, -0.0715, 0.66), ring(0.019, 0.017, -0.0715, 0.33),
-             ring(0.019, 0.017, -0.0715, 0.02)]
+    # 外の面は、ふちから中心線へ向かって輪を細かく重ねる（凹みがなめらかに出るように）。
+    rings = [ring(0, 0, -0.036), ring(0, 0, -0.047), ring(0, 0, -0.058), ring(0, 0, -0.068),
+             ring(0.006, 0.006, -0.074), ring(0.016, 0.014, -0.074), ring(0.019, 0.017, -0.0715)]
+    rings += [ring(0.019, 0.017, -0.0715, k) for k in (0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2, 0.1, 0.02)]
     p.loft(rings, "PAINT", True, False, True, True)
     # クランク軸のふくらみと、後ろの点検ふた
     p.tube([P(BB_F, BB_U, -0.0715), P(BB_F, BB_U, -0.0805)], 0.021, "PAINT", 16)
@@ -618,8 +640,9 @@ def bar_path(sg):
             P(0.77, 1.030, sg * 0.235), P(0.705, 1.0348, sg * 0.2575), P(0.585, 1.030, sg * 0.265)]
 
 
-def build_steer(pivot):
-    p = Part("Steer", pivot)
+def build_fork(pivot):
+    """フォーククラウンから下（足・前ブレーキ・ライト）。ぶつけて曲がるときは、クラウンを中心に回す。"""
+    p = Part("Fork", pivot)
     PA, CH, BK = "PAINT", "CHROME", "BLACK_PLASTIC"
     # フォーククラウンと肩
     p.tube([SA(-0.004, 0.0, -0.060), SA(-0.004, 0.0, 0.060)], 0.014, PA, 12)
@@ -632,8 +655,7 @@ def build_steer(pivot):
                       6), (0.0125, 0.0075), PA, 10)
         p.box(P(WB, R_TIRE - 0.002, sg * 0.0535), FWD, UP, X, 0.024, 0.032, 0.004, PA)
         p.tube([P(WB, R_TIRE, sg * 0.056), P(WB, R_TIRE, sg * 0.064)], 0.0085, CH, 6, flat=True)
-        # かごの支え（ステムの根元から後ろの壁へ／底から前輪の軸へ）
-        p.tube([SA(0.21, 0.012, sg * 0.018), P(0.90, 0.865, sg * 0.03), P(0.948, 0.80, sg * 0.05)], 0.004, CH, 6)
+        # かごの支え（底から前輪の軸へ）
         p.tube([P(1.085, 0.735, sg * 0.118), P(1.095, 0.55, sg * 0.085), P(WB, R_TIRE + 0.004, sg * 0.0605)],
                0.003, CH, 6)
         # 前ブレーキ（キャリパー）のうでとゴム
@@ -641,40 +663,8 @@ def build_steer(pivot):
                        P(0.9515, 0.5892, sg * 0.027)], 5), 0.0045, CH, 6)
         p.box(P(0.9515, 0.5892, sg * 0.0195), P(0.866, 0.5) - P(0, 0), X, P(-0.5, 0.866) - P(0, 0), 0.045, 0.010,
               0.012, BK)
-        # グリップ（ゴム。ひだ付き）とつば
-        g0, g1 = P(0.705, 1.0348, sg * 0.2575), P(0.585, 1.030, sg * 0.265)
-        stations = [g0.lerp(g1, i / 16) for i in range(17)]
-        radii = [0.0165 if i % 2 == 0 else 0.0152 for i in range(17)]
-        radii[-1] = 0.0165
-        # 先を丸く閉じる（ハンドルの管の端がグリップの外へ出ないように）
-        stations.append(g1 + (g1 - g0).normalized() * 0.006)
-        radii.append(0.0115)
-        p.tube(stations, radii, "RUBBER_GRIP", 12)
-        p.tube([g0, g0.lerp(g1, 0.05)], 0.0215, "RUBBER_GRIP", 12)
-        # ブレーキレバーの台座
-        p.tube([P(0.731, 1.0338, sg * 0.2525), P(0.717, 1.0344, sg * 0.2553)], 0.0148, BK, 10)
-        p.box(P(0.741, 1.020, sg * 0.243), FWD, X, UP, 0.030, 0.016, 0.022, BK)
     p.tube([P(WB, R_TIRE, -0.066), P(WB, R_TIRE, 0.066)], 0.0045, CH, 8)
-    # ステム（突き出し）とハンドル
-    p.tube([SA(0.204), SA(0.214)], 0.019, CH, 6, flat=True)
-    p.tube([SA(0.214), SA(0.315)], 0.0111, CH, 12)
-    p.tube([SA(0.315), SA(0.322)], 0.006, CH, 6, flat=True)
-    p.tube(spline([SA(0.300), P(0.800, 0.958), P(0.830, 0.955), P(0.853, 0.950)], 4), (0.0118, 0.013), CH, 10)
-    p.tube([P(0.853, 0.950, -0.017), P(0.853, 0.950, 0.017)], 0.0165, CH, 12)
-    bar = list(reversed(bar_path(-1))) + bar_path(1)
-    p.tube(spline(bar, 5), 0.0111, CH, 12)
-    # ベル（左）
-    bell = P(0.800, 1.028, 0.208)
-    p.lathe([(0.0008, 0.030), (0.010, 0.029), (0.019, 0.024), (0.025, 0.015), (0.027, 0.004), (0.027, 0.0),
-             (0.0008, 0.0)], bell, UP, FWD, CH, 20)
-    p.tube([P(0.800, 1.016, 0.208), bell], 0.008, BK, 8)
-    p.box(P(0.772, 1.034, 0.214), FWD, X, UP, 0.022, 0.008, 0.004, BK)
     p.tube([SA(-0.004, 0.014), SA(-0.004, 0.036)], 0.004, CH, 6)
-    # ブレーキのワイヤー（右レバー→前ブレーキ、左レバー→フレームのワイヤーへ）
-    p.tube(spline([P(0.745, 1.02, -0.240), P(0.86, 1.03, -0.19), P(0.915, 0.95, -0.10), P(0.915, 0.80, -0.045),
-                   P(0.932, 0.69, -0.030)], 12), 0.0025, BK, 6)
-    p.tube(spline([P(0.745, 1.02, 0.240), P(0.86, 1.03, 0.19), P(0.915, 0.96, 0.10), P(0.925, 0.90, 0.05),
-                   P(0.935, 0.855, 0.03)], 12), 0.0025, BK, 6)
     # ブロックダイナモとライト（右）
     a = radians(116.0)
     radial = P(cos(a), sin(a)) - P(0, 0)
@@ -694,6 +684,72 @@ def build_steer(pivot):
     return p
 
 
+# ベルの中心（ふたの下の面）。レバーの軸は、ここを通る上向きの軸。
+BELL_F, BELL_U, BELL_S = 0.800, 1.028, 0.208
+
+
+def build_steer(pivot):
+    """ステム・ハンドル・グリップ・ベル。フォークは Fork（子）。"""
+    p = Part("Steer", pivot)
+    PA, CH, BK = "PAINT", "CHROME", "BLACK_PLASTIC"
+    for sg in (-1, 1):
+        # かごの支え（ステムの根元から後ろの壁へ）
+        p.tube([SA(0.21, 0.012, sg * 0.018), P(0.90, 0.865, sg * 0.03), P(0.948, 0.80, sg * 0.05)], 0.004, CH, 6)
+        # グリップ（ゴム。ひだ付き）とつば
+        g0, g1 = P(0.705, 1.0348, sg * 0.2575), P(0.585, 1.030, sg * 0.265)
+        stations = [g0.lerp(g1, i / 16) for i in range(17)]
+        radii = [0.0165 if i % 2 == 0 else 0.0152 for i in range(17)]
+        radii[-1] = 0.0165
+        # 先を丸く閉じる（ハンドルの管の端がグリップの外へ出ないように）
+        stations.append(g1 + (g1 - g0).normalized() * 0.006)
+        radii.append(0.0115)
+        p.tube(stations, radii, "RUBBER_GRIP", 12)
+        p.tube([g0, g0.lerp(g1, 0.05)], 0.0215, "RUBBER_GRIP", 12)
+        # ブレーキレバーの台座
+        p.tube([P(0.731, 1.0338, sg * 0.2525), P(0.717, 1.0344, sg * 0.2553)], 0.0148, BK, 10)
+        p.box(P(0.741, 1.020, sg * 0.243), FWD, X, UP, 0.030, 0.016, 0.022, BK)
+    # ステム（突き出し）とハンドル
+    p.tube([SA(0.204), SA(0.214)], 0.019, CH, 6, flat=True)
+    p.tube([SA(0.214), SA(0.315)], 0.0111, CH, 12)
+    p.tube([SA(0.315), SA(0.322)], 0.006, CH, 6, flat=True)
+    p.tube(spline([SA(0.300), P(0.800, 0.958), P(0.830, 0.955), P(0.853, 0.950)], 4), (0.0118, 0.013), CH, 10)
+    p.tube([P(0.853, 0.950, -0.017), P(0.853, 0.950, 0.017)], 0.0165, CH, 12)
+    bar = list(reversed(bar_path(-1))) + bar_path(1)
+    p.tube(spline(bar, 5), 0.0111, CH, 12)
+    # ベル（左）。ふたと台。弾くレバーは BellLever（別の部品）。
+    bell = P(BELL_F, BELL_U, BELL_S)
+    p.lathe([(0.0008, 0.030), (0.010, 0.029), (0.019, 0.024), (0.025, 0.015), (0.027, 0.004), (0.027, 0.0),
+             (0.0008, 0.0)], bell, UP, FWD, CH, 20)
+    p.tube([P(BELL_F, BELL_U - 0.012, BELL_S), bell], 0.008, BK, 8)
+    # ブレーキのワイヤー（右レバー→前ブレーキ、左レバー→フレームのワイヤーへ）
+    p.tube(spline([P(0.745, 1.02, -0.240), P(0.86, 1.03, -0.19), P(0.915, 0.95, -0.10), P(0.915, 0.80, -0.045),
+                   P(0.932, 0.69, -0.030)], 12), 0.0025, BK, 6)
+    p.tube(spline([P(0.745, 1.02, 0.240), P(0.86, 1.03, 0.19), P(0.915, 0.96, 0.10), P(0.925, 0.90, 0.05),
+                   P(0.935, 0.855, 0.03)], 12), 0.0025, BK, 6)
+    return p
+
+
+# ベルのレバーの先（親指を当てる板）の、ベルの中心から見た向き（まうしろ＝乗り手のほう）と長さ。
+# 左ななめ後ろはハンドルの管が通るので、まうしろへ出す。親指で内（右）へ弾く。
+BELL_LEVER_DIR = (-1.0, 0.0)   # (前, 左)
+BELL_LEVER_REACH = 0.040
+
+
+def build_bell_lever():
+    """ベルを鳴らすレバー。原点＝ベルの中心の軸（ふたのすぐ下）。上向きの軸のまわりに回して弾く。"""
+    pivot = P(BELL_F, BELL_U - 0.004, BELL_S)
+    p = Part("BellLever", translation(pivot))
+    out = (FWD * BELL_LEVER_DIR[0] + X * BELL_LEVER_DIR[1]).normalized()
+    side = UP.cross(out).normalized()
+    # 軸の輪、うで（ふたの下から外へ）、親指を当てる板（立った小さな板。角を落とす）
+    p.tube([pivot - UP * 0.003, pivot + UP * 0.003], 0.0095, "CHROME", 10)
+    p.box(pivot + out * 0.021, out, side, UP, 0.030, 0.0075, 0.0028, "CHROME")
+    tab = pivot + out * BELL_LEVER_REACH + UP * 0.004
+    p.loft([rrect(tab - out * 0.0016, side, UP, 0.0075, 0.0085, 0.003, 3),
+            rrect(tab + out * 0.0016, side, UP, 0.0075, 0.0085, 0.003, 3)], "BLACK_PLASTIC", True, False, True, True)
+    return p
+
+
 def build_brake_lever(name, sg):
     pivot = P(0.745, 1.012, sg * 0.236)
     p = Part(name, translation(pivot))
@@ -706,7 +762,7 @@ def build_brake_lever(name, sg):
 def build_fender_front(steer_m):
     p = Part("FenderFront", steer_m)
     axle = P(WB, R_TIRE)
-    p.lathe(fender_section(), axle, X, FWD, "STAINLESS", 29, radians(42), radians(215), ref2=UP, closed=True, caps=True)
+    p.lathe(fender_section(), axle, X, FWD, "STAINLESS", 76, radians(42), radians(215), ref2=UP, closed=True, caps=True)
     p.lathe(fender_section(half=0.031, crown=0.008, thick=0.003), axle, X, FWD, "RUBBER_GRIP", 3, radians(215),
             radians(232), ref2=UP, closed=True, caps=True)
     for sg in (-1, 1):
@@ -728,14 +784,15 @@ def build_basket():
         return resample_closed(loop, n)
 
     # 上のふち（太い）・途中の輪・底のふち
-    p.tube(level(1.0, 56), 0.0032, "ZINC", 6, closed=True)
+    # 針金は 1.5 cm ほどの間隔で折れるようにする（つぶれ・凹みがなめらかに出るように）。
+    p.tube(level(1.0, 84), 0.0032, "ZINC", 6, closed=True)
     for t in (0.25, 0.5, 0.75):
-        p.tube(level(t, 56), 0.0016, "ZINC", 5, closed=True)
-    p.tube(level(0.0, 56), 0.0022, "ZINC", 5, closed=True)
+        p.tube(level(t, 84), 0.0016, "ZINC", 5, closed=True)
+    p.tube(level(0.0, 84), 0.0022, "ZINC", 5, closed=True)
     # たての針金
     low, high = level(0.0, wires), level(1.0, wires)
     for a, b in zip(low, high):
-        p.tube([a.lerp(b, i / 6) for i in range(7)], 0.0016, "ZINC", 5, caps=False)
+        p.tube([a.lerp(b, i / 16) for i in range(17)], 0.0016, "ZINC", 5, caps=False)
     # 底の格子
     hu, hv, rad = 0.130, 0.150, 0.030
 
@@ -747,12 +804,46 @@ def build_basket():
     for i in range(-4, 5):
         d = i * 0.03
         w = half_width(d, hu, hv)
-        p.tube([bottom_c + FWD * d + X * (-w + 2 * w * k / 8) for k in range(9)], 0.0016, "ZINC", 5, caps=False)
+        p.tube([bottom_c + FWD * d + X * (-w + 2 * w * k / 18) for k in range(19)], 0.0016, "ZINC", 5, caps=False)
     for i in range(-4, 5):
         d = i * 0.032
         w = half_width(d, hv, hu)
-        p.tube([bottom_c + X * d + FWD * (-w + 2 * w * k / 8) for k in range(9)], 0.0016, "ZINC", 5, caps=False)
+        p.tube([bottom_c + X * d + FWD * (-w + 2 * w * k / 16) for k in range(17)], 0.0016, "ZINC", 5, caps=False)
     return p
+
+
+# リムのゆがみ（シェイプキー Buckle を 1 にしたとき）。横ぶれの幅と、ぶつけた所のへこみ。
+BUCKLE_LATERAL = 0.024
+BUCKLE_FLAT = 0.016
+BUCKLE_FLAT_WIDTH = 0.20   # ラジアン
+
+
+def add_buckle_key(obj, phase_deg, flat_deg):
+    """車輪に、リムがゆがんだ形のシェイプキー Buckle を足す（頂点の数は同じ。ゲーム側で 0〜1 を掛ける）。
+
+    ポテトチップのように2山で横へ波打ち（リムが「たこ」になる）、ぶつけた所は内へ平たくつぶれる。
+    ハブは動かさず、リムへ向かって大きくする。車輪と一緒に回るので、回るたびに左右へぶれて見える。
+    """
+    mesh = obj.data
+    if mesh.shape_keys is None:
+        obj.shape_key_add(name="Basis", from_mix=False)
+    key = obj.shape_key_add(name="Buckle", from_mix=False)
+    phase, flat = radians(phase_deg), radians(flat_deg)
+    for i, v in enumerate(mesh.vertices):
+        co = v.co
+        r = sqrt(co.y * co.y + co.z * co.z)
+        if r < 0.03:
+            continue
+        theta = atan2(co.z, -co.y)
+        w = min(max((r - 0.03) / (0.29 - 0.03), 0.0), 1.0)
+        w = w * w * (3.0 - 2.0 * w)
+        dx = BUCKLE_LATERAL * w * sin(2.0 * theta + phase)
+        d = atan2(sin(theta - flat), cos(theta - flat))
+        dent = BUCKLE_FLAT * w * 2.718281828 ** (-(d / BUCKLE_FLAT_WIDTH) ** 2)
+        scale = (r - dent) / r
+        key.data[i].co = Vector((co.x + dx, co.y * scale, co.z * scale))
+    key.value = 0.0
+    return key
 
 
 # ---------------------------------------------------------------------------
@@ -798,17 +889,21 @@ def build():
     add(build_chain_case())
     add(build_saddle(translation(SEAT(SEAT_POST_TOP))))
     add(build_stand(translation(P(0.0, R_TIRE))))
-    add(build_wheel("RearWheel", 0.0, True))
+    rear_wheel = add(build_wheel("RearWheel", 0.0, True))
+    add_buckle_key(rear_wheel[0], 70.0, 200.0)
     crank = add(build_crank(translation(P(BB_F, BB_U))))
     add(build_pedal("PedalR", -1, 1), crank)
     add(build_pedal("PedalL", 1, -1), crank)
     steer_m = steer_pivot()
     steer = add(build_steer(steer_m))
-    add(build_fender_front(steer_m), steer)
+    fork = add(build_fork(steer_m), steer)
+    add(build_fender_front(steer_m), fork)
+    front_wheel = add(build_wheel("FrontWheel", WB, False), fork)
+    add_buckle_key(front_wheel[0], 0.0, 15.0)
     add(build_basket(), steer)
-    add(build_wheel("FrontWheel", WB, False), steer)
     add(build_brake_lever("BrakeLeverL", 1), steer)
     add(build_brake_lever("BrakeLeverR", -1), steer)
+    add(build_bell_lever(), steer)
 
     bpy.context.view_layer.update()
     report = {"objects": {}, "tris": 0}
@@ -818,7 +913,8 @@ def build():
         mesh = obj.data
         tris = sum(len(poly.vertices) - 2 for poly in mesh.polygons)
         report["objects"][name] = {"tris": tris, "materials": [m.name for m in mesh.materials],
-                                   "parent": obj.parent.name if obj.parent else None}
+                                   "parent": obj.parent.name if obj.parent else None,
+                                   "shape_keys": [k.name for k in mesh.shape_keys.key_blocks] if mesh.shape_keys else []}
         report["tris"] += tris
         for v in mesh.vertices:
             w = obj.matrix_world @ v.co
@@ -911,8 +1007,13 @@ def export_glb(path):
         obj.hide_set(False)
         obj.select_set(True)
     view_layer.objects.active = coll.objects[ROOT_NAME]
-    bpy.ops.export_scene.gltf(filepath=path, export_format="GLB", use_selection=True, export_apply=True,
+    # シェイプキー（車輪の Buckle）は値 0 で書き出す。モディファイアは使っていないので、適用は要らない。
+    for obj in coll.objects:
+        if obj.type == "MESH" and obj.data.shape_keys is not None:
+            for key in obj.data.shape_keys.key_blocks:
+                key.value = 0.0
+    bpy.ops.export_scene.gltf(filepath=path, export_format="GLB", use_selection=True, export_apply=False,
                               export_yup=True, export_animations=False, export_materials="EXPORT",
                               export_normals=True, export_tangents=False, export_cameras=False,
-                              export_lights=False)
+                              export_lights=False, export_morph=True, export_morph_normal=True)
     return path

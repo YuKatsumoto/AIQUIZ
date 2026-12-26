@@ -5,7 +5,8 @@ extends Node
 ## elimination と同じ作り方）、演出の始まりから結果発表の最初の 1.5 秒までを撮る。
 ## 確かめること：暗転を使わない／魂が死んだ所から抜け出し、捕まるまで横へ動かない／近い 2 人は縄 1 本、離れた 2 人は
 ## 両手の縄で捕まえる／ハテナが到着から投げつけまで画面に入っている／カメラが一度も飛ばない（カットなし）／
-## コースを流してゴールの手前まで寄せる／魂が結果発表の幽霊にそのまま渡る／渡すときに魂がレーンに立っている。
+## コースを流してゴールの手前まで寄せる／魂が結果発表の幽霊にそのまま渡る／渡すときに魂がレーンに立っている／
+## 縄がギザギザに折れ曲がらず、輪が伸び縮みしない。
 
 var OUT := "res://artifacts/elimination_lasso/runtime/"
 var helper: Node
@@ -28,6 +29,8 @@ var rider_phase := "aiming"
 var view := ""
 var from_t := 0.0
 var to_t := 99.0
+## この時刻で終える（stop=4.2。縄の動きだけを手早く撮り直すとき）。途中で終えたら、終わりまでの確かめは飛ばす
+var stop_t := INF
 var checks := 0
 var failures: Array[String] = []
 var samples: Array[Dictionary] = []
@@ -62,6 +65,7 @@ func run() -> void:
 		if arg.begins_with("view="): view = arg.trim_prefix("view=")
 		if arg.begins_with("from="): from_t = float(arg.trim_prefix("from="))
 		if arg.begins_with("to="): to_t = float(arg.trim_prefix("to="))
+		if arg.begins_with("stop="): stop_t = float(arg.trim_prefix("stop="))
 		if arg.begins_with("out="): OUT = "res://artifacts/elimination_lasso/runtime/" + arg.trim_prefix("out=") + "/"
 	GameManager.graphics_quality = quality
 	get_tree().root.size = Vector2i(1280, 720)
@@ -97,6 +101,7 @@ func run() -> void:
 	check(lasso != null, "GameWorld owns the elimination lasso director")
 	if lasso != null:
 		lasso.debug_view = view
+		lasso.debug_profile = true
 	var director: Node3D = world.get("_result_ceremony_director")
 	var camera_rig: Node = world.get("camera_controller")
 	var next_shot := 0.0
@@ -121,6 +126,9 @@ func run() -> void:
 	var last_lasso_eye := Vector3.ZERO
 	var max_frame_ms := 0.0
 	var hitches: Array = []
+	## 縄の折れ曲がり（度）と輪の伸び縮み（割合）のいちばん大きい値と、その時刻。場面ごと：垂らす（hang）・回す（twirl）・
+	## 放す（release。ハテナの体と帽子のそば）・飛ぶ（flight）・締める（cinch）・吊って運ぶ（haul）
+	var rope_shape := {}
 	var frame_started := Time.get_ticks_usec()
 	for _frame in range(fps * 34):
 		await RenderingServer.frame_post_draw
@@ -141,6 +149,27 @@ func run() -> void:
 				hitches.append([snappedf(lasso.elapsed(), 0.01), snappedf(frame_ms, 0.1)])
 			lasso_seen = true
 			var t := lasso.elapsed()
+			if t >= stop_t:
+				break
+			if t >= EliminationLassoDirector.T_CLOUD_ARRIVE - 0.4 and t < EliminationLassoDirector.T_FLING:
+				var scene := "hang" if t < EliminationLassoDirector.T_WINDUP else "twirl"
+				if t >= EliminationLassoDirector.T_CINCHED:
+					scene = "haul"
+				elif t >= EliminationLassoDirector.T_CINCH:
+					scene = "cinch"
+				elif t >= EliminationLassoDirector.T_RELEASE + 0.12:
+					scene = "flight"
+				elif t >= EliminationLassoDirector.T_RELEASE:
+					scene = "release"
+				for rope_key in ["_rope", "_rope_l"]:
+					var rope := lasso.get(rope_key) as LassoRope
+					if rope == null or not is_instance_valid(rope):
+						continue
+					var kink := rope.get_max_kink_deg()
+					var stretch := absf(rope.get_loop_span() / maxf(rope.loop_length, 0.01) - 1.0)
+					note_rope(rope_shape, scene + "_stem_kink", kink.x, t)
+					note_rope(rope_shape, scene + "_loop_kink", kink.y, t)
+					note_rope(rope_shape, scene + "_loop_stretch", stretch, t)
 			if t >= next_shot and t >= from_t and t <= to_t:
 				next_shot = t + every - 0.0005
 				save_frame("frames/lasso_%05.2f" % t)
@@ -248,8 +277,33 @@ func run() -> void:
 				save_frame("ceremony_1.5")
 				break
 		await get_tree().process_frame
+	var rope_ms := {}
+	if lasso != null and lasso.debug_rope_frames > 0:
+		rope_ms = {"mean": snappedf(float(lasso.debug_rope_usec) / float(lasso.debug_rope_frames) / 1000.0, 0.001),
+			"peak": snappedf(float(lasso.debug_rope_peak_usec) / 1000.0, 0.001), "frames": lasso.debug_rope_frames}
+	if is_finite(stop_t) and ceremony_frames == 0:
+		# 途中で終える：縄の動きを撮り直すためだけの回なので、終わりまでの確かめはしない
+		var partial := {"partial": true, "stop": stop_t, "spread": spread, "plan": plan, "rope_ms": rope_ms, "rope_shape": rope_shape,
+			"samples": samples}
+		FileAccess.open(OUT + "report.json", FileAccess.WRITE).store_string(JSON.stringify(partial, "\t"))
+		print("ELIMINATION_LASSO_RUNTIME " + JSON.stringify({"partial": true, "stop": stop_t, "plan": plan, "rope_ms": rope_ms,
+			"rope_shape": rope_shape}))
+		world.queue_free()
+		await frames(2)
+		for provider in helper.providers: provider.free()
+		helper.free()
+		get_tree().quit(0)
+		return
 	check(lasso_seen, "lasso presentation plays when both are out")
 	check(not covered, "no screen wipe before the finale")
+	# 縄：ゴムのように伸びない。投げた輪は、空中でギザギザに折れずになめらかなまま
+	var worst_stretch := 0.0
+	for key: String in rope_shape:
+		if key.ends_with("loop_stretch"):
+			worst_stretch = maxf(worst_stretch, float((rope_shape[key] as Array)[0]))
+	check(worst_stretch < 0.2, "the rope keeps its length (largest stretch %.0f%%)" % (worst_stretch * 100.0))
+	var air_kink := float((rope_shape.get("flight_loop_kink", [0.0, 0.0]) as Array)[0])
+	check(rope_shape.has("flight_loop_kink") and air_kink < 45.0, "the thrown loop stays smooth in the air (sharpest bend %.0f deg)" % air_kink)
 	for player_index in [1, 2]:
 		check(float(emerge.get(player_index, INF)) < 0.6, "P%d soul leaves its body where it fell (%.2f m)" % [player_index, float(emerge.get(player_index, INF))])
 	for player_index in [1, 2]:
@@ -291,15 +345,22 @@ func run() -> void:
 		check(float(handoff.get("ghost%d_error" % player_index, INF)) < 0.08, "P%d soul stands on its lane at the hand-over (%.3f m)" % [player_index, float(handoff.get("ghost%d_error" % player_index, INF))])
 	var report := {"passed": failures.is_empty(), "checks": checks, "failures": failures, "fps": fps, "quality": quality,
 		"death": death, "spread": spread, "plan": plan, "handoff": handoff, "cut": cut, "max_frame_ms": max_frame_ms, "hitches": hitches,
-		"renderer": RenderingServer.get_current_rendering_method(), "samples": samples}
+		"rope_ms": rope_ms, "rope_shape": rope_shape, "renderer": RenderingServer.get_current_rendering_method(), "samples": samples}
 	FileAccess.open(OUT + "report.json", FileAccess.WRITE).store_string(JSON.stringify(report, "\t"))
 	print("ELIMINATION_LASSO_RUNTIME " + JSON.stringify({"passed": failures.is_empty(), "checks": checks, "failures": failures,
-		"plan": plan, "handoff": handoff, "cut": cut, "max_frame_ms": max_frame_ms, "hitches": hitches}))
+		"plan": plan, "handoff": handoff, "cut": cut, "max_frame_ms": max_frame_ms, "hitches": hitches, "rope_ms": rope_ms,
+		"rope_shape": rope_shape}))
 	world.queue_free()
 	await frames(2)
 	for provider in helper.providers: provider.free()
 	helper.free()
 	get_tree().quit(0 if failures.is_empty() else 1)
+
+
+## いちばん大きい値と、その時刻を覚える。
+static func note_rope(into: Dictionary, key: String, value: float, t: float) -> void:
+	if not into.has(key) or value > float((into[key] as Array)[0]):
+		into[key] = [snappedf(value, 0.001), snappedf(t, 0.01)]
 
 
 ## 魂の所（投げ縄の監督の空間）。サメに乗った乗り手はサメの子なので、ワールドから直す。

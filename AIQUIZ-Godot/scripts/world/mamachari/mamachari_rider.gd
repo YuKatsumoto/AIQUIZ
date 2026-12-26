@@ -59,6 +59,19 @@ const GROUND_ANKLE_HEIGHT := 0.12
 const FOOT_STEP_LIFT := 0.10
 ## 着地で腰が沈む量。
 const LAND_DIP := 0.07
+## 空走：力を抜いて上体を起こす量（度）。ブレーキ：腕をつっぱって腰が前へずれる量（m）と前傾（度）。
+const COAST_UPRIGHT := Vector2(3.0, 6.0)
+const BRACE_SLIDE := 0.04
+const BRACE_LEAN := Vector2(2.0, 6.0)
+## こぐたびに、上体が左右へ揺れる角度（度）。
+const ROCK_ROLL := 2.2
+## 壁にぶつかった：前へ投げ出される腰の動き（前・上。m）と前傾（度）、そのあとのけぞる量（度）。
+const LURCH_FORWARD := 0.24
+const LURCH_UP := 0.10
+const LURCH_LEAN := Vector2(14.0, 26.0)
+const RECOIL_LEAN := Vector2(8.0, 18.0)
+## 下がるときに後ろをふり返る角度（度）：背骨・首・頭。
+const LOOK_BACK := Vector3(16.0, 22.0, 26.0)
 
 const FINGERS: Array[String] = ["index", "middle", "ring", "pinky"]
 
@@ -72,9 +85,18 @@ static func apply(parts: Dictionary, rig: MamachariRig, container: Node3D, pose:
 	var bike := rig.frame_basis()
 	var body: Basis = pose.get("body_basis", bike)
 	var standing := _ease(float(pose.get("standing", 0.0)))
-	var foot_down := _ease(float(pose.get("foot_down", 0.0)))
 	var air := _ease(float(pose.get("air", 0.0)))
 	var land := float(pose.get("land", 0.0))
+	# サドルの前へ降りて立つ度合い（片足をつく・足で下がる・滑って倒れる）。古い呼び方（foot_down だけ）にも合わせる。
+	var straddle := _ease(float(pose.get("straddle", pose.get("foot_down", 0.0))))
+	var straddle_side := float(pose.get("straddle_side", 1.0))
+	var hip_drop := float(pose.get("hip_drop", 0.0))
+	var coast := float(pose.get("coast", 0.0))
+	var brace := float(pose.get("brace", 0.0))
+	var rock := float(pose.get("rock", 0.0))
+	var lurch := float(pose.get("lurch", 0.0))
+	var recoil := float(pose.get("recoil", 0.0))
+	var look_back := float(pose.get("look_back", 0.0))
 	var origin := rig.transform.origin
 	var crank := rig.crank_angle
 
@@ -82,38 +104,51 @@ static func apply(parts: Dictionary, rig: MamachariRig, container: Node3D, pose:
 	var seat_point := rig.seat_position() + bike.y * HIP_ABOVE_SEAT
 	var stand_point := origin + body.y * (STAND_HIP_HEIGHT + STAND_BOB * cos(crank) * cos(crank)) 		+ body.z * STAND_HIP_FORWARD - body.x * (STAND_SHIFT * cos(crank))
 	var air_point := origin + body.y * AIR_HIP_HEIGHT + body.z * AIR_HIP_FORWARD
-	var down_point := origin + body.y * DOWN_HIP_HEIGHT + body.z * DOWN_HIP_FORWARD + body.x * DOWN_HIP_SIDE
-	var pelvis_origin := seat_point.lerp(stand_point, standing).lerp(air_point, air).lerp(down_point, foot_down)
+	var down_point := origin + body.y * (DOWN_HIP_HEIGHT - hip_drop) + body.z * DOWN_HIP_FORWARD + body.x * (DOWN_HIP_SIDE * straddle_side)
+	var pelvis_origin := seat_point.lerp(stand_point, standing).lerp(air_point, air).lerp(down_point, straddle)
 	pelvis_origin -= body.y * (LAND_DIP * land)
-	var lean := LEAN_SEATED.lerp(LEAN_STANDING, standing).lerp(LEAN_AIR, air).lerp(LEAN_FOOT_DOWN, foot_down)
+	# ブレーキで腰が前へずれ、ぶつかると前・上へ投げ出される。
+	pelvis_origin += body.z * (BRACE_SLIDE * brace * (1.0 - straddle) + LURCH_FORWARD * lurch) + body.y * (LURCH_UP * lurch)
+	var lean := LEAN_SEATED.lerp(LEAN_STANDING, standing).lerp(LEAN_AIR, air).lerp(LEAN_FOOT_DOWN, straddle)
 	lean += Vector2(4.0, 8.0) * land
+	lean -= COAST_UPRIGHT * coast * (1.0 - standing) * (1.0 - straddle)
+	lean += BRACE_LEAN * brace * (1.0 - straddle)
+	lean += LURCH_LEAN * lurch - RECOIL_LEAN * recoil
 
 	# 上体
 	var pelvis_basis := body * Basis(Vector3.RIGHT, deg_to_rad(lean.x))
 	pelvis.transform = Transform3D(pelvis_basis, pelvis_origin)
 	var spine := parts.get("spine") as Node3D
-	var spine_basis := pelvis_basis * Basis(Vector3.RIGHT, deg_to_rad(lean.y))
+	# こぐたびに左右へ揺れ、下がるときは左の肩ごしに後ろを見る。
+	var spine_roll := deg_to_rad(ROCK_ROLL) * rock * (1.0 - standing) * (1.0 - straddle)
+	var spine_basis := pelvis_basis * Basis(Vector3.RIGHT, deg_to_rad(lean.y)) * Basis(Vector3.BACK, spine_roll) * Basis(Vector3.UP, deg_to_rad(LOOK_BACK.x) * look_back)
 	var spine_origin := pelvis_origin
 	if spine != null:
 		spine_origin = pelvis_origin + pelvis_basis * spine.position
 		spine.global_basis = world * spine_basis
-	var head_up := deg_to_rad((lean.x + lean.y) * HEAD_UP_RATIO)
+	# ぶつかると頭が前へ振られ、のけぞるときは遅れて後ろへ倒れる。
+	var head_up := deg_to_rad((lean.x + lean.y) * HEAD_UP_RATIO - 10.0 * lurch + 6.0 * recoil)
 	var neck := parts.get("neck") as Node3D
-	var neck_basis := spine_basis * Basis(Vector3.RIGHT, -head_up)
+	var neck_basis := spine_basis * Basis(Vector3.RIGHT, -head_up) * Basis(Vector3.UP, deg_to_rad(LOOK_BACK.y) * look_back)
 	if neck != null:
 		neck.global_basis = world * neck_basis
 	var head := parts.get("head_pivot") as Node3D
 	if head != null:
-		head.global_basis = world * (neck_basis * Basis(Vector3.RIGHT, -head_up))
+		head.global_basis = world * (neck_basis * Basis(Vector3.RIGHT, -head_up) * Basis(Vector3.UP, deg_to_rad(LOOK_BACK.z) * look_back))
 
 	var foot_pitch := deg_to_rad(lerpf(FOOT_PITCH_SEATED, FOOT_PITCH_STANDING, standing) * (1.0 - air))
+	var default_ground := Vector2(GROUND_FOOT_SIDE, GROUND_FOOT_FORWARD)
 	for prefix: String in ["l_", "r_"]:
-		# "l_" は乗り手の右（-X）。地面につくのは乗り手の左足（"r_"）。
+		# "l_" は乗り手の右（-X）。止まって地面につくのは乗り手の左足（"r_"）。
 		var right := prefix == "l_"
 		var side := -1.0 if right else 1.0
+		var ground := _ease(float(pose.get("ground_right", 0.0)) if right else float(pose.get("ground_left", pose.get("foot_down", 0.0))))
+		var ground_pos: Vector2 = pose.get("ground_right_pos" if right else "ground_left_pos", default_ground)
+		var lift := float(pose.get("lift_right" if right else "lift_left", FOOT_STEP_LIFT * sin(PI * ground)))
 		_solve_leg(parts, prefix, rig, right, side, bike, body, world, pelvis_origin, pelvis_basis, foot_pitch,
-			0.0 if right else foot_down)
+			ground, ground_pos, lift)
 		_solve_arm(parts, prefix, rig, right, side, bike, world, spine_origin, spine_basis)
+	_push_bell(parts, float(pose.get("thumb", 0.0)))
 
 
 static func _ease(value: float) -> float:
@@ -123,7 +158,7 @@ static func _ease(value: float) -> float:
 static func _solve_leg(
 	parts: Dictionary, prefix: String, rig: MamachariRig, right: bool, side: float,
 	bike: Basis, body: Basis, world: Basis, pelvis_origin: Vector3, pelvis_basis: Basis,
-	foot_pitch: float, ground: float
+	foot_pitch: float, ground: float, ground_pos: Vector2, lift: float
 ) -> void:
 	var hip := parts.get(prefix + "hip") as Node3D
 	var knee := parts.get(prefix + "knee") as Node3D
@@ -144,8 +179,10 @@ static func _solve_leg(
 		# 地面につく足：床は水平なので、体の向きの水平成分だけを使う。
 		var flat_z := Vector3(body.z.x, 0.0, body.z.z).normalized()
 		var flat := Basis(Vector3.UP.cross(flat_z).normalized(), Vector3.UP, flat_z)
-		var planted := center + flat.x * (side * GROUND_FOOT_SIDE) + flat.z * GROUND_FOOT_FORWARD + Vector3.UP * GROUND_ANKLE_HEIGHT
-		target = target.lerp(planted, ground) + Vector3.UP * (FOOT_STEP_LIFT * sin(PI * ground))
+		var planted := center + flat.x * (side * ground_pos.x) + flat.z * ground_pos.y
+		# 自転車の原点が床より上がっているとき（後輪が浮いたとき）も、足は床の高さに置く。
+		planted.y = rig.floor_height() + GROUND_ANKLE_HEIGHT
+		target = target.lerp(planted, ground) + Vector3.UP * lift
 		foot_basis = Basis(foot_basis.get_rotation_quaternion().slerp(flat.get_rotation_quaternion(), ground))
 	# ひざは前へ、少し外へ曲げる。
 	var joint := _two_bone(hip_origin, target, THIGH, CALF, bike.z + bike.x * (side * 0.12))
@@ -184,6 +221,18 @@ static func _solve_arm(
 	var hand_x := hand_y.cross(hand_z).normalized()
 	wrist.global_basis = world * Basis(hand_x, hand_y, hand_z)
 	_curl_fingers(parts, prefix)
+
+
+## ベルを弾く：乗り手の左手（"r_"）の親指を、前へ伸ばして内へ押す。
+static func _push_bell(parts: Dictionary, amount: float) -> void:
+	if amount <= 0.001:
+		return
+	var prox := parts.get("r_thumb_prox") as Node3D
+	var dist := parts.get("r_thumb_dist") as Node3D
+	if prox != null:
+		prox.rotation += Vector3(deg_to_rad(-22.0), deg_to_rad(-30.0), deg_to_rad(-18.0)) * amount
+	if dist != null:
+		dist.rotation += Vector3(deg_to_rad(12.0), 0.0, 0.0) * amount
 
 
 ## 指をグリップに巻きつける（親指は作ったときの形のまま）。

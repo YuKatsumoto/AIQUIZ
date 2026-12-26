@@ -211,3 +211,9 @@ export (Ogg Vorbis, quality 5, 44.1 kHz). Cue names and levels live in
 | `game/wall_crash.ogg` | 75 CC0 breaking / falling / hit sfx | rubberduck | https://opengameart.org/content/75-cc0-breaking-falling-hit-sfx | `bfh1_hit_05` |
 
 Downloaded on 2026-10-09. Each source page listed CC0.
+
+## Mamachari (secret ride) (2026-11-15)
+
+`game/bike_bell.ogg` (the bicycle bell rung with the jump key) and `game/bike_skid.ogg` (the tyre slide
+and clatter of the cosmetic over-turn fall) were synthesized for this project without external samples.
+No third-party license restrictions. Rebuild with `tools/audio/make_bike_sfx.py`.

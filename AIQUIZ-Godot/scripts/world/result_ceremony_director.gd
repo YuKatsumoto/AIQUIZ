@@ -10,6 +10,7 @@ extends Node3D
 ## Blender/After Effects clock.
 
 const Motion = preload("res://scripts/world/result_finale/result_finale_motion.gd")
+const FinaleSafety = preload("res://scripts/core/finale_safety.gd")
 const KEY_LIGHT_COLOR := Color(1.0, 0.91, 0.76)
 const RIM_ENERGY := 0.9
 const GHOST_ARC_HEIGHT := 2.4
@@ -95,7 +96,7 @@ func result_elapsed() -> float:
 func crowd_egg_target() -> Node3D:
 	if _stage == null or _render_prewarm_active or game_state == null or not game_state.result_presentation_active:
 		return null
-	if not allow_egg_target:
+	if not allow_egg_target or not FinaleSafety.eggs_allowed():
 		return null
 	if result_elapsed() < Motion.VERDICT:
 		return null
@@ -126,11 +127,28 @@ func update_result_ceremony(delta: float) -> void:
 		_effects.clear()
 		_cues.clear()
 		_stage.build(game_state.result_winner)
+		# この結果発表の足あとを書き始める（落ちたとき、どの合図の直後だったかが残る）。
+		FinaleSafety.trace_begin({
+			"winner": game_state.result_winner,
+			"quality": GameManager.graphics_quality,
+			"window": str(DisplayServer.window_get_size()),
+			"max_fps": Engine.max_fps,
+			"elapsed": snappedf(game_state.result_ceremony_elapsed, 0.001),
+			"from_elimination": game_state.result_from_elimination,
+			# 2 人とも脱落して終わった試合は、2 人とも幽霊で出る（ghosts：1 = P1、2 = P2、3 = 2 人とも）。
+			"ghosts": game_state.result_ghost_mask,
+			"hp": [game_state.get_player_hp(1), game_state.get_player_hp(2)],
+			"score": [game_state.score, game_state.player2_score],
+			"wall": game_state.current_wall_index,
+			"window_mode": DisplayServer.window_get_mode(),
+			"screen": str(DisplayServer.screen_get_size(DisplayServer.window_get_current_screen())),
+		})
 		if game_state.sudden_death_aborted:
 			# The descent came back up: the draw already had its verdict and every burst.
 			_cues["verdict"] = game_state.result_ceremony_elapsed
 			_stage.skip_effects_before(game_state.result_ceremony_elapsed)
 	var elapsed := result_elapsed()
+	FinaleSafety.trace_frame(elapsed, Motion.VERDICT)
 	_effects.setup(GameManager.graphics_quality)
 	_stage.set_ghost_sources(_ghosts)
 	_stage.update_stage(elapsed, stage_origin(game_state))
@@ -256,6 +274,7 @@ func _update_beats(elapsed: float) -> void:
 	if _cue("roll", elapsed >= roll_start and elapsed < roll_start + 0.25):
 		AudioManager.play_sfx(&"score_drum_roll")
 	if _cue("verdict", elapsed >= Motion.VERDICT):
+		FinaleSafety.mark("verdict", {"elapsed": snappedf(elapsed, 0.001), "winner": game_state.result_winner})
 		AudioManager.play_sfx(&"score_drum_finish")
 		game_state.camera_shake = maxf(game_state.camera_shake, 0.45)
 		# The result music starts once the winner is known; the murmur gives way to it.
@@ -386,6 +405,7 @@ func _night_amount() -> float:
 
 
 func _reset_presentation() -> void:
+	FinaleSafety.trace_end()
 	AudioManager.stop_sfx(&"score_drum_roll")
 	AudioManager.stop_sfx(&"score_drum_finish")
 	_stage.clear()

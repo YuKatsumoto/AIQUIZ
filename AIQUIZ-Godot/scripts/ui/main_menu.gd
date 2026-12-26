@@ -177,6 +177,7 @@ func _ready() -> void:
 			res_option.select(0)
 
 	_setup_graphics_quality_option()
+	GameManager.graphics_quality_changed.connect(_on_graphics_quality_changed)
 	_setup_max_fps_option()
 	_layout_settings_panel()
 	ApiStatusAutoload.check_completed.connect(_update_api_status_text)
@@ -441,7 +442,7 @@ func _update_live_viewport_quality() -> void:
 
 	# 物理解像度で描画できている時はスーパーサンプリングを控えめに、低解像度時は強めに掛ける
 	# 壁のLabel3Dを含むため、常にネイティブ解像度を維持する。
-	GraphicsQuality.apply_text_viewport(live_viewport, GameManager.graphics_quality)
+	GraphicsQuality.apply_text_viewport(live_viewport, GameManager.graphics_quality, true)
 
 func _sync_menu_wall_preview_players() -> void:
 	if not _menu_wall_preview or not _menu_wall_preview.has_method("sync_menu_player_count"):
@@ -1500,9 +1501,12 @@ func practice_close_settings() -> void:
 ## スマホの「もどる」（Android の戻るジェスチャー。MobileLifecycle が Esc として流す）。
 ## 開いているものを 1 つ閉じ、設定の手順ならモード選択へ、トップで何も開いていなければ終了の確認を出す。
 ## 上に重ねる画面（チュートリアルの選択・操作紹介・カスタマイズ・練習のパネル）は自分で Esc を受ける。
-## デスクトップの Esc の動きは変えない。
+## デスクトップの Esc は、トップで何も開いていないときに終了の確認を出すだけ（_handle_desktop_escape）。
 func _unhandled_input(event: InputEvent) -> void:
-	if not MobileUi.is_touch_ui() or not MobileMenu.is_back_event(event):
+	if not MobileMenu.is_back_event(event):
+		return
+	if not MobileUi.is_touch_ui():
+		_handle_desktop_escape()
 		return
 	get_viewport().set_input_as_handled()
 	if _menu_exit_in_progress or SceneTransition.is_transitioning():
@@ -1524,6 +1528,22 @@ func _unhandled_input(event: InputEvent) -> void:
 	if game_state != null and game_state.menu_step == Constants.MENU_STEP_CONFIG:
 		_on_back_pressed()
 		return
+	MobileMenu.request_quit_confirm()
+
+
+## デスクトップの Esc：タイトル（モード選択）で何も開いていないときだけ「ゲームを終了しますか？」を出す。
+## 設定パネル・設定の手順・上に重ねる画面・ロゴの演出中・画面の切り替え中は、これまでどおり何もしない。
+## 出ているあいだの Esc（閉じる）とキーの受け止めは MobileLifecycle._input がする。
+func _handle_desktop_escape() -> void:
+	if _menu_exit_in_progress or SceneTransition.is_transitioning():
+		return
+	if _title_logo_intro != null and _title_logo_intro.is_running():
+		return
+	if settings_panel.visible or _menu_overlay_open():
+		return
+	if game_state == null or game_state.menu_step != Constants.MENU_STEP_MODE:
+		return
+	get_viewport().set_input_as_handled()
 	MobileMenu.request_quit_confirm()
 
 
@@ -2224,10 +2244,19 @@ func _on_graphics_quality_selected(index: int) -> void:
 	var quality: String = GraphicsQuality.BALANCED
 	if index >= 0 and index < GraphicsQuality.VALID_QUALITIES.size():
 		quality = GraphicsQuality.VALID_QUALITIES[index]
+	# 見た目は _on_graphics_quality_changed が当てる（GameManager.graphics_quality_changed）。
 	GameManager.set_graphics_quality(quality)
-	GraphicsQuality.apply_text_viewport(live_viewport, quality)
+
+
+## 画質が変わったとき：設定での選択と、重い PC で自動で下げたとき（PerformanceGovernor）。
+func _on_graphics_quality_changed(quality: String) -> void:
+	GraphicsQuality.apply_text_viewport(live_viewport, quality, true)
 	if _menu_wall_preview and _menu_wall_preview.has_method("apply_graphics_quality"):
 		_menu_wall_preview.call("apply_graphics_quality")
+	if graphics_quality_option != null:
+		var item := graphics_quality_option.get_item_index(GraphicsQuality.rank(quality))
+		if item >= 0 and graphics_quality_option.selected != item:
+			graphics_quality_option.select(item)
 
 
 func _on_resolution_selected(index: int) -> void:

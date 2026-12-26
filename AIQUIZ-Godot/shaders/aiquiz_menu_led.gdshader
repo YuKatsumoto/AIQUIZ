@@ -71,24 +71,18 @@ vec3 screen_image(vec2 cell, vec2 uv_dx, vec2 uv_dy) {
 	return img;
 }
 
-vec3 program_level(int level, vec2 uv) {
-	if (level <= 0) {
-		return texture(program, uv).rgb;
-	} else if (level == 1) {
-		return texture(program_mip1, uv).rgb;
-	} else if (level == 2) {
-		return texture(program_mip2, uv).rgb;
-	} else if (level == 3) {
-		return texture(program_mip3, uv).rgb;
-	}
-	return texture(program_mip4, uv).rgb;
-}
-
 // Trilinear between the programme's half-size copies.
+// 5 枚とも textureLod で読み、段（lod）に近い 2 枚にだけ重みを乗せる。段を if で選んで texture() で読むと、
+// ピクセルごとに分かれる分岐の内側の texture() になり（結果は未定義）、境目で GPU が止まった
+// （goal_stand_scoreboard_led.gdshader の冒頭を参照）。
 vec3 program_at(vec2 uv, float lod) {
 	lod = clamp(lod, 0.0, 4.0);
-	int level = int(floor(lod));
-	return mix(program_level(level, uv), program_level(min(level + 1, 4), uv), fract(lod));
+	vec3 color = textureLod(program, uv, 0.0).rgb * max(0.0, 1.0 - abs(lod));
+	color += textureLod(program_mip1, uv, 0.0).rgb * max(0.0, 1.0 - abs(lod - 1.0));
+	color += textureLod(program_mip2, uv, 0.0).rgb * max(0.0, 1.0 - abs(lod - 2.0));
+	color += textureLod(program_mip3, uv, 0.0).rgb * max(0.0, 1.0 - abs(lod - 3.0));
+	color += textureLod(program_mip4, uv, 0.0).rgb * max(0.0, 1.0 - abs(lod - 4.0));
+	return color;
 }
 
 void fragment() {

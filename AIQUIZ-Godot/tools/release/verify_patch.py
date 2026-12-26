@@ -17,6 +17,8 @@
 import argparse
 import json
 import os
+import ctypes
+import ctypes.wintypes
 import re
 import shutil
 import subprocess
@@ -63,21 +65,50 @@ def remove_tree(path):
     print("消せませんでした。手で消してください: " + path)
 
 
+def close_window(pid):
+    """ゲームのウィンドウに「閉じる」を送る（× ボタンと同じ、ふつうの終了）。"""
+    user32 = ctypes.windll.user32
+
+    @ctypes.WINFUNCTYPE(ctypes.wintypes.BOOL, ctypes.wintypes.HWND, ctypes.wintypes.LPARAM)
+    def each(hwnd, _):
+        owner = ctypes.wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+        if owner.value == pid and user32.IsWindowVisible(hwnd):
+            user32.PostMessageW(hwnd, 0x0010, 0, 0)  # WM_CLOSE
+        return True
+
+    user32.EnumWindows(each, 0)
+
+
+def read_log(log_path, started):
+    if os.path.isfile(log_path) and os.path.getmtime(log_path) >= started - 1.0:
+        with open(log_path, encoding="utf-8", errors="replace") as handle:
+            return handle.read()
+    return ""
+
+
 def run_game(exe, log_path, timeout):
-    """ゲームを起動し、メニューまで届く（STARTUP_LOADING が出る）か、時間切れになるまで待つ。記録の文を返す。"""
+    """ゲームを起動し、メニューまで届く（STARTUP_LOADING が出る）か、時間切れになるまで待つ。記録の文を返す。
+
+    配布版は記録をまとめて書くので、STARTUP_LOADING の行が途中までしか書かれていないことがある。
+    そこで強制終了すると残りが消えるので、ウィンドウを閉じてふつうに終了させ、書き終わった記録を読む。
+    """
     started = time.time()
     process = subprocess.Popen([exe], cwd=os.path.dirname(exe))
     text = ""
     try:
         while time.time() - started < timeout:
             time.sleep(1.0)
-            if os.path.isfile(log_path) and os.path.getmtime(log_path) >= started - 1.0:
-                with open(log_path, encoding="utf-8", errors="replace") as handle:
-                    text = handle.read()
-                if "STARTUP_LOADING " in text:
-                    break
-            if process.poll() is not None:
+            text = read_log(log_path, started) or text
+            if "STARTUP_LOADING " in text or process.poll() is not None:
                 break
+        if process.poll() is None:
+            time.sleep(2.0)
+            close_window(process.pid)
+            try:
+                process.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                pass
     finally:
         if process.poll() is None:
             process.terminate()
@@ -85,7 +116,7 @@ def run_game(exe, log_path, timeout):
                 process.wait(timeout=15)
             except subprocess.TimeoutExpired:
                 process.kill()
-    return text
+    return read_log(log_path, started) or text
 
 
 def main():
@@ -113,6 +144,15 @@ def main():
     if os.path.exists(VERIFIED_FILE):
         os.remove(VERIFIED_FILE)
 
+    # この検証は、ゲームが閉じないときは強制終了する。そのままにすると、異常終了の見張り
+    # （scripts/autoload/crash_sentinel.gd）が次の起動で「前回は落ちた」と見なして画質を下げるので、
+    # 見張りの記録は検証の前の中身に戻す。
+    session_state = os.path.join(user_dir, "logs", "session_state.json")
+    session_before = None
+    if os.path.isfile(session_state):
+        with open(session_state, "rb") as handle:
+            session_before = handle.read()
+
     had_updates = os.path.isdir(updates)
     if had_updates:
         os.rename(updates, backup)
@@ -131,6 +171,11 @@ def main():
         remove_tree(updates)
         if had_updates:
             os.rename(backup, updates)
+        if session_before is not None:
+            with open(session_state, "wb") as handle:
+                handle.write(session_before)
+        elif os.path.isfile(session_state):
+            os.remove(session_state)
 
     problems = []
     if "[PatchBoot] patch %s loaded on base %s" % (version, base["version"]) not in text:
